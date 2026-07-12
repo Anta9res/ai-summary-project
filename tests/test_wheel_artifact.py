@@ -64,7 +64,10 @@ def test_clean_wheel_contains_installable_cli_and_no_dev_trees(tmp_path):
         assert "Version: 1.5.0" in metadata
         assert "unstructured[pdf]" in metadata
         assert "ocrmypdf" not in metadata.lower()
-        assert any(name.endswith(".dist-info/LICENSE") for name in names)
+        assert any(
+            name.endswith((".dist-info/LICENSE", ".dist-info/licenses/LICENSE"))
+            for name in names
+        )
         archive.extractall(extracted)
 
     env = os.environ.copy()

@@ -35,11 +35,11 @@ def check_links(root: Path = PROJECT_ROOT):
 def main() -> int:
     failures = check_links()
     if failures:
-        print("发现无效的本地 Markdown 链接：")
+        print("Invalid local Markdown links:")
         for failure in failures:
             print(f"- {failure}")
         return 1
-    print("本地 Markdown 链接检查通过")
+    print("Local Markdown link check passed")
     return 0
 
 
