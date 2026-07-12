@@ -100,6 +100,27 @@ class TestRegexFallback:
 
         assert len(chapters) >= 1
 
+    def test_duplicate_toc_titles_prefer_later_body_occurrences(self):
+        markdown = (
+            "# 目录\n"
+            "## 第一章 总则\n## 第二章 分则\n"
+            + "目录说明" * 20
+            + "\n## 第一章 总则\n"
+            + "第一章正文" * 60
+            + "\n## 第二章 分则\n"
+            + "第二章正文" * 60
+        )
+        raw = _make_pruned_result([])
+
+        chapters = ChapterSplitter().detect_chapters(markdown, raw)
+
+        by_number = {
+            ChapterSplitter._chapter_number_key(chapter.title): chapter
+            for chapter in chapters
+        }
+        assert by_number["第一章"].position == markdown.rfind("## 第一章 总则")
+        assert by_number["第二章"].position == markdown.rfind("## 第二章 分则")
+
 
 class TestSplitByChapters:
     def test_split_output_files(self):
@@ -120,8 +141,8 @@ class TestSplitByChapters:
                 assert f.endswith("_提取文本.md")
                 assert "test_pdf" in os.path.basename(f)
 
-    def test_skip_small_chunks(self):
-        """<200 字符片段应跳过"""
+    def test_merge_small_chunks_without_losing_content(self):
+        """<200 字符片段应合并到相邻章节，不能静默丢弃"""
         markdown = "## 第一章 总则\n\n" + "x" * 250 + "\n\n## 第二章 短章\n\n短" + "\n\n## 第三章 更多\n\n" + "y" * 250
         chapters = [
             Chapter(title="第一章 总则", position=markdown.find("## 第一章 总则"), level="chapter"),
@@ -133,8 +154,25 @@ class TestSplitByChapters:
             splitter = ChapterSplitter()
             files = splitter.split_by_chapters(markdown, chapters, "test_pdf", tmpdir)
 
-            assert len(files) == 2  # 第二章 因 <200 字符被跳过
+            assert len(files) == 2
             assert all("短章" not in os.path.basename(f) for f in files)
+            merged_content = "\n".join(
+                open(path, encoding="utf-8").read() for path in files
+            )
+            assert "## 第二章 短章" in merged_content
+            assert "短" in merged_content
+
+    def test_all_short_content_is_still_emitted(self):
+        markdown = "## 第一章 短章\n\n定义"
+        chapters = [Chapter(title="第一章 短章", position=0, level="chapter")]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            files = ChapterSplitter().split_by_chapters(
+                markdown, chapters, "test_pdf", tmpdir
+            )
+
+            assert len(files) == 1
+            assert "定义" in open(files[0], encoding="utf-8").read()
 
     def test_preamble_handling(self):
         """第一个章边界之前的内容应输出为前言文件"""

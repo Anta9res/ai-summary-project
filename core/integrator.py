@@ -6,9 +6,10 @@ import os
 import re
 from pathlib import Path
 from datetime import datetime
-from typing import List, Tuple, Dict
+from typing import List, Tuple, Dict, Optional
 from collections import defaultdict
 from core.pdf_parser import PDFParser
+from utils.file_utils import atomic_write_text_set, recover_atomic_write_text_set
 
 
 class NoteIntegrator:
@@ -72,7 +73,9 @@ class NoteIntegrator:
         
         return []
     
-    def load_notes(self, notes_dir: str) -> List[Tuple[str, str]]:
+    def load_notes(
+        self, notes_dir: str, note_files: Optional[List[str]] = None
+    ) -> List[Tuple[str, str]]:
         """
         加载所有笔记文件
         
@@ -83,7 +86,11 @@ class NoteIntegrator:
             [(filename, content), ...]
         """
         notes_path = Path(notes_dir)
-        md_files = list(notes_path.glob("*.md"))
+        md_files = (
+            [Path(file_path) for file_path in note_files]
+            if note_files is not None
+            else list(notes_path.glob("*.md"))
+        )
         
         # 过滤掉README等特殊文件,只保留笔记文件（以_笔记.md结尾）
         lecture_files = [f for f in md_files if f.name.endswith('_笔记.md')]
@@ -129,8 +136,8 @@ class NoteIntegrator:
         merged_lines.append(f"# {subject_name} - 完整复习笔记\n")
         merged_lines.append("> 本文档整合了所有讲次的复习笔记,包含完整的知识点、公式和思维导图素材。")
         merged_lines.append("> ")
-        merged_lines.append("> - ⭐⭐⭐ 标记核心必考知识点")
-        merged_lines.append("> - 🎯 标记考试重点")
+        merged_lines.append("> - ⭐⭐⭐ 标记课件核心知识点")
+        merged_lines.append("> - 🎯 标记复习重点与题型推测；确定性考试表述需同时附考试证据类型和可追溯定位")
         merged_lines.append("> - 💻 标记实践应用\n")
         
         # 总目录
@@ -285,7 +292,7 @@ class NoteIntegrator:
         readme_lines.append("- ⭐⭐⭐ 核心知识点(必须掌握)")
         readme_lines.append("- ⭐⭐ 重要知识点(需要理解)")
         readme_lines.append("- ⭐ 补充内容(了解即可)")
-        readme_lines.append("- 🎯 考试重点")
+        readme_lines.append("- 🎯 复习重点与题型推测（确定性考试表述需附证据）")
         readme_lines.append("- 💻 实践应用")
         readme_lines.append("- 💡 重点总结")
         readme_lines.append("- 🔗 知识关联\n")
@@ -297,7 +304,8 @@ class NoteIntegrator:
         notes_dir: str, 
         output_dir: str,
         subject_name: str = None,
-        verbose: bool = True
+        verbose: bool = True,
+        note_files: Optional[List[str]] = None,
     ) -> Dict:
         """
         执行完整的整合流程
@@ -324,9 +332,15 @@ class NoteIntegrator:
         if verbose:
             print("\n📚 开始笔记整合...")
             print("="*60)
+
+        publish_journal = os.path.join(output_dir, ".integrate_publish.json")
+        recover_atomic_write_text_set(publish_journal)
         
         # 加载笔记
-        notes_data = self.load_notes(notes_dir)
+        notes_data = self.load_notes(notes_dir, note_files=note_files)
+
+        if not notes_data:
+            raise ValueError(f"没有可整合的笔记: {notes_dir}")
         
         if verbose:
             print(f"✅ 加载 {len(notes_data)} 个笔记文件")
@@ -340,13 +354,11 @@ class NoteIntegrator:
         
         # 后处理(如果有)
         if self.post_processor:
-            merged_content, _ = self.post_processor.process(merged_content, merged_path)
-        
-        with open(merged_path, 'w', encoding='utf-8') as f:
-            f.write(merged_content)
-        
-        if verbose:
-            print(f"✅ {merged_path} ({len(merged_content)//1024}KB)")
+            merged_content, quality_passed = self.post_processor.process(
+                merged_content, merged_path
+            )
+            if not quality_passed:
+                raise ValueError("完整复习笔记质量检查未通过，未发布聚合产物")
         
         # 生成索引
         if verbose:
@@ -355,12 +367,6 @@ class NoteIntegrator:
         index_content = self.generate_index(notes_data)
         index_path = os.path.join(output_dir, "笔记索引.md")
         
-        with open(index_path, 'w', encoding='utf-8') as f:
-            f.write(index_content)
-        
-        if verbose:
-            print(f"✅ {index_path}")
-        
         # 生成README
         if verbose:
             print("\n生成README...")
@@ -368,17 +374,24 @@ class NoteIntegrator:
         readme_content = self.generate_readme(len(notes_data))
         readme_path = os.path.join(notes_dir, "README.md")
         
-        with open(readme_path, 'w', encoding='utf-8') as f:
-            f.write(readme_content)
-        
+        # 辅助产物先发布，完整笔记最后发布；任一步失败则恢复旧版本。
+        atomic_write_text_set([
+            (readme_path, readme_content),
+            (index_path, index_content),
+            (merged_path, merged_content),
+        ], journal_path=publish_journal)
+
         if verbose:
+            print(f"✅ {merged_path} ({len(merged_content)//1024}KB)")
+            print(f"✅ {index_path}")
             print(f"✅ {readme_path}")
         
         # 返回统计
         stats = {
             'notes_count': len(notes_data),
             'merged_size': len(merged_content),
-            'files_generated': 3
+            'files_generated': 3,
+            'artifacts': [merged_path, index_path, readme_path],
         }
         
         if verbose:

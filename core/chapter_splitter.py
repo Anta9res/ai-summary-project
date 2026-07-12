@@ -18,6 +18,8 @@ import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
+from utils.file_utils import atomic_write_text
+
 
 # 匹配章/节标题的正则
 CHAPTER_PATTERN = re.compile(r'第[一二三四五六七八九十百\d]+章')
@@ -209,15 +211,17 @@ class ChapterSplitter:
 
         for c in regex:
             key = self._chapter_number_key(c.title)
-            c_pos = markdown_text.find(c.title)
             if key not in merged:
                 merged[key] = c
             else:
-                existing_pos = markdown_text.find(merged[key].title)
-                if existing_pos < 0 and c_pos >= 0:
-                    # pruned 条目有换行等问题无法定位 → 用 regex 条目替换
-                    merged[key] = c
-                elif existing_pos >= 0 and c_pos >= 0 and len(c.title) > len(merged[key].title):
+                existing = merged[key]
+                # 同一章在目录与正文重复时，正文标题通常是后一次出现。
+                # 保留 prunedResult 页码，但使用正则给出的精确字符位置。
+                if c.position >= existing.position:
+                    if existing.page and not c.page:
+                        c.page = existing.page
+                    if len(existing.title) > len(c.title):
+                        c.title = existing.title
                     merged[key] = c
 
         return list(merged.values())
@@ -309,11 +313,22 @@ class ChapterSplitter:
         unique = []
 
         for item in items:
-            # 在 markdown 中定位标题
-            pos = markdown_text.find(item.title)
-            if pos == -1:
-                # 尝试模糊匹配（去掉首尾空白）
-                pos = markdown_text.find(item.title.strip())
+            # 正则检测已提供精确位置时优先保留，避免重复标题回退到目录页。
+            pos = item.position
+            position_is_verified = False
+            if 0 <= pos < len(markdown_text):
+                line_end = markdown_text.find('\n', pos)
+                if line_end == -1:
+                    line_end = len(markdown_text)
+                line = markdown_text[pos:line_end]
+                position_is_verified = (
+                    self._chapter_number_key(item.title) in line
+                    or item.title.strip() in line
+                )
+            if not position_is_verified:
+                pos = markdown_text.find(item.title)
+                if pos == -1:
+                    pos = markdown_text.find(item.title.strip())
 
             if item.title in seen_titles:
                 continue
@@ -341,7 +356,7 @@ class ChapterSplitter:
 
         - 第一个章边界之前的内容 → 00_前言_{pdf_name}_提取文本.md
         - 每个章 → {idx:02d}_{章标题}_{pdf_name}_提取文本.md
-        - 过滤内容 <200 字符的片段
+        - 小于 200 字符的片段合并到相邻章节，避免静默丢内容
         """
         os.makedirs(output_dir, exist_ok=True)
         output_files = []
@@ -352,17 +367,20 @@ class ChapterSplitter:
         # 按位置排序
         chapters.sort(key=lambda c: c.position)
 
-        # 第一个边界之前的内容 → 前言
+        # 第一个边界之前的内容 → 前言；过短前言并入第一个章节。
+        short_preamble = ""
         if chapters[0].position > 0:
             preamble = markdown_text[:chapters[0].position].strip()
             if len(preamble) >= self.MIN_CHUNK_CHARS:
                 filename = f"00_前言_{pdf_name}_提取文本.md"
                 filepath = os.path.join(output_dir, filename)
-                with open(filepath, 'w', encoding='utf-8') as f:
-                    f.write(preamble)
+                atomic_write_text(filepath, preamble)
                 output_files.append(filepath)
+            else:
+                short_preamble = preamble
 
-        # 逐章切割
+        # 先构造全部章节片段，再把短片段并入相邻章节。
+        segments = []
         for i, chapter in enumerate(chapters):
             start_pos = chapter.position
             if i + 1 < len(chapters):
@@ -371,16 +389,51 @@ class ChapterSplitter:
                 end_pos = len(markdown_text)
 
             content = markdown_text[start_pos:end_pos].strip()
-            if len(content) < self.MIN_CHUNK_CHARS:
+            if i == 0 and short_preamble:
+                content = f"{short_preamble}\n\n{content}".strip()
+            segments.append({"index": i + 1, "chapter": chapter, "content": content})
+
+        merged_segments = []
+        pending_prefix = None
+        for segment in segments:
+            if len(segment["content"]) < self.MIN_CHUNK_CHARS:
+                if merged_segments:
+                    merged_segments[-1]["content"] = (
+                        merged_segments[-1]["content"]
+                        + "\n\n"
+                        + segment["content"]
+                    ).strip()
+                elif pending_prefix is None:
+                    pending_prefix = segment
+                else:
+                    pending_prefix["content"] = (
+                        pending_prefix["content"]
+                        + "\n\n"
+                        + segment["content"]
+                    ).strip()
                 continue
 
+            if pending_prefix is not None:
+                segment["content"] = (
+                    pending_prefix["content"]
+                    + "\n\n"
+                    + segment["content"]
+                ).strip()
+                pending_prefix = None
+            merged_segments.append(segment)
+
+        # 所有章节都很短时仍输出合并内容，而不是返回空结果。
+        if pending_prefix is not None:
+            merged_segments.append(pending_prefix)
+
+        for segment in merged_segments:
+            chapter = segment["chapter"]
             safe_title = self.SAFE_FILENAME_RE.sub('', chapter.title)[:50]
-            filename = f"{i + 1:02d}_{safe_title}_{pdf_name}_提取文本.md"
+            filename = (
+                f"{segment['index']:02d}_{safe_title}_{pdf_name}_提取文本.md"
+            )
             filepath = os.path.join(output_dir, filename)
-
-            with open(filepath, 'w', encoding='utf-8') as f:
-                f.write(content)
-
+            atomic_write_text(filepath, segment["content"])
             output_files.append(filepath)
 
         return output_files

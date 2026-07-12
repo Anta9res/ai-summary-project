@@ -6,20 +6,128 @@
 import os
 import tempfile
 import logging
-from typing import Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Callable, Optional, Tuple
 from unstructured.partition.pdf import partition_pdf
 from openai import OpenAI
 from pathlib import Path
 
+from utils.file_utils import atomic_write_text
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+
+
+def _mask_file_id(file_id: str) -> str:
+    return f"…{file_id[-4:]}" if file_id else "<unknown>"
+
+
+def _close_client(client) -> None:
+    if client is not None and hasattr(client, 'close'):
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+def _stable_request_error(exc: Exception) -> Tuple[str, str]:
+    error_name = type(exc).__name__.lower()
+    if 'authentication' in error_name or 'permission' in error_name:
+        return 'authentication_error', '模型服务鉴权失败'
+    if 'ratelimit' in error_name:
+        return 'rate_limit', '模型服务请求过于频繁，请稍后重试'
+    if 'timeout' in error_name:
+        return 'timeout', '模型服务请求超时'
+    return 'request_error', '模型服务请求失败'
+
+
+def estimate_tokens(text: str) -> int:
+    """无额外 tokenizer 依赖的保守输入 token 估算。"""
+    return max(1, (len(text.encode('utf-8')) + 2) // 3)
+
+
+def _notify_result(
+    callback: Optional[Callable[['LLMResult'], None]], result: 'LLMResult'
+) -> None:
+    if callback:
+        try:
+            callback(result)
+        except Exception:
+            logger.warning("模型 usage 回调失败")
+
+
+@dataclass
+class LLMResult:
+    """结构化模型调用结果，供内部流程判断完整性。"""
+
+    content: Optional[str] = None
+    finish_reason: Optional[str] = None
+    usage: dict = field(default_factory=dict)
+    error_kind: Optional[str] = None
+    error_message: Optional[str] = None
+    remote_file_id: Optional[str] = None
+
+    @property
+    def success(self) -> bool:
+        return bool(self.content and self.content.strip()) and self.error_kind is None
+
+
+def _completion_to_result(completion, remote_file_id: Optional[str] = None) -> LLMResult:
+    """将 OpenAI-compatible completion 归一化为可判定的终态结果。"""
+    if not completion.choices:
+        return LLMResult(
+            remote_file_id=remote_file_id,
+            error_kind="invalid_response",
+            error_message="响应格式异常，没有找到 choices",
+        )
+
+    choice = completion.choices[0]
+    content = choice.message.content
+    finish_reason = getattr(choice, 'finish_reason', None)
+    normalized_reason = (
+        str(finish_reason).strip().lower() if finish_reason is not None else None
+    )
+    usage = getattr(completion, 'usage', None)
+    usage_data = usage.model_dump() if usage and hasattr(usage, 'model_dump') else {}
+
+    if normalized_reason == 'length':
+        return LLMResult(
+            content=content, finish_reason=normalized_reason, usage=usage_data,
+            error_kind="truncated", error_message="模型响应因达到长度限制被截断",
+            remote_file_id=remote_file_id,
+        )
+    if normalized_reason == 'content_filter':
+        return LLMResult(
+            content=content, finish_reason=normalized_reason, usage=usage_data,
+            error_kind="content_filter", error_message="模型响应被内容过滤器中止",
+            remote_file_id=remote_file_id,
+        )
+    if not content or not content.strip():
+        return LLMResult(
+            finish_reason=normalized_reason, usage=usage_data,
+            error_kind="empty_response", error_message="模型响应内容为空",
+            remote_file_id=remote_file_id,
+        )
+    if normalized_reason != 'stop':
+        return LLMResult(
+            content=content, finish_reason=normalized_reason, usage=usage_data,
+            error_kind="invalid_finish_reason",
+            error_message=f"模型响应未以正常终态结束: {normalized_reason or 'missing'}",
+            remote_file_id=remote_file_id,
+        )
+
+    return LLMResult(
+        content=content, finish_reason=normalized_reason, usage=usage_data,
+        remote_file_id=remote_file_id,
+    )
 
 def upload_file(file_path: str, api_key: str, base_url: str = _DEFAULT_BASE_URL) -> Optional[str]:
     if not os.path.exists(file_path):
         print(f"错误：文件不存在 - {file_path}")
         return None
 
+    client = None
     try:
         client = OpenAI(
             api_key=api_key,
@@ -36,13 +144,35 @@ def upload_file(file_path: str, api_key: str, base_url: str = _DEFAULT_BASE_URL)
             )
         
         file_id = file_object.id
-        print(f"文件上传成功，文件ID: {file_id}")
+        print(f"文件上传成功，文件ID: {_mask_file_id(file_id)}")
         
         return file_id
             
     except Exception as e:
-        logger.error(f"文件上传异常: {str(e)}")
+        error_kind, error_message = _stable_request_error(e)
+        logger.error(f"文件上传失败 ({error_kind}): {error_message}")
         return None
+    finally:
+        _close_client(client)
+
+
+def delete_file(file_id: str, api_key: str,
+                base_url: str = _DEFAULT_BASE_URL) -> bool:
+    """尽力删除远端临时文件；失败不覆盖主请求结果。"""
+    client = None
+    try:
+        client = OpenAI(api_key=api_key, base_url=base_url)
+        client.files.delete(file_id)
+        print(f"远端临时文件已删除: {_mask_file_id(file_id)}")
+        return True
+    except Exception as exc:
+        error_kind, _ = _stable_request_error(exc)
+        logger.warning(
+            f"远端临时文件删除失败 ({error_kind}, id={_mask_file_id(file_id)})"
+        )
+        return False
+    finally:
+        _close_client(client)
 
 
 def _partition_pdf_robust(pdf_path: str):
@@ -159,12 +289,7 @@ def extract_content_from_pdf(pdf_path: str, save_path: Optional[str] = None,
         saved_path = None
         if save_path:
             try:
-                # 确保目标目录存在
-                os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
-                
-                # 保存处理后的内容
-                with open(save_path, 'w', encoding='utf-8') as f:
-                    f.write(markdown_content)
+                atomic_write_text(save_path, markdown_content)
                 print(f"处理后的内容已保存到: {save_path}")
                 saved_path = save_path
             except Exception as e:
@@ -179,13 +304,14 @@ def extract_content_from_pdf(pdf_path: str, save_path: Optional[str] = None,
 
 # 其余对话/流程函数保持不变
 
-def chat_with_file(file_id: str, question: str, api_key: str,
-                   base_url: str = _DEFAULT_BASE_URL,
-                   model: str = "qwen-long",
-                   system_prompt: str = "",
-                   temperature: float = 0.7,
-                   max_tokens: int = 4096,
-                   top_p: float = 1.0) -> Optional[str]:
+def chat_with_file_result(file_id: str, question: str, api_key: str,
+                          base_url: str = _DEFAULT_BASE_URL,
+                          model: str = "qwen-long",
+                          system_prompt: str = "",
+                          temperature: float = 0.7,
+                          max_tokens: int = 4096,
+                          top_p: float = 1.0) -> LLMResult:
+    client = None
     try:
         client = OpenAI(
             api_key=api_key,
@@ -216,44 +342,81 @@ def chat_with_file(file_id: str, question: str, api_key: str,
 
         print("API 响应成功")
 
-        if completion.choices and len(completion.choices) > 0:
-            answer = completion.choices[0].message.content
-            return answer
-        else:
-            logger.error("响应格式异常：没有找到choices")
-            return None
+        return _completion_to_result(completion, remote_file_id=file_id)
 
     except Exception as e:
-        print(f"对话请求异常: {str(e)}")
-        return None
+        error_kind, error_message = _stable_request_error(e)
+        return LLMResult(
+            remote_file_id=file_id,
+            error_kind=error_kind,
+            error_message=error_message,
+        )
+    finally:
+        _close_client(client)
+
+
+def chat_with_file(file_id: str, question: str, api_key: str,
+                   base_url: str = _DEFAULT_BASE_URL,
+                   model: str = "qwen-long",
+                   system_prompt: str = "",
+                   temperature: float = 0.7,
+                   max_tokens: int = 4096,
+                   top_p: float = 1.0) -> Optional[str]:
+    """兼容旧接口：成功时返回文本，失败时返回 None。"""
+    result = chat_with_file_result(
+        file_id, question, api_key=api_key, base_url=base_url,
+        model=model, system_prompt=system_prompt,
+        temperature=temperature, max_tokens=max_tokens, top_p=top_p,
+    )
+    if not result.success and result.error_message:
+        print(result.error_message)
+    return result.content if result.success else None
 
 
 def process_pdf_file(file_path: str, question: str, save_path: Optional[str] = None,
                      api_key: str = "", base_url: str = _DEFAULT_BASE_URL,
                      model: str = "qwen-long", system_prompt: str = "",
                      temperature: float = 0.7, max_tokens: int = 4096,
-                     top_p: float = 1.0) -> Tuple[bool, str, Optional[str]]:
+                     top_p: float = 1.0,
+                     context_window: int = 131072,
+                     result_callback: Optional[Callable[[LLMResult], None]] = None
+                     ) -> Tuple[bool, str, Optional[str]]:
     temp_file_path = None
     saved_file_path = None
+    file_id = None
     try:
         temp_file_path, saved_file_path = extract_content_from_pdf(file_path, save_path,
                                                                     api_key=api_key, base_url=base_url)
         if not temp_file_path:
             return False, "PDF处理失败", None
 
+        with open(temp_file_path, 'r', encoding='utf-8') as extracted_file:
+            estimated_input = estimate_tokens(
+                system_prompt + question + extracted_file.read()
+            )
+        if estimated_input + max_tokens > context_window:
+            return False, (
+                f"输入内容预计 {estimated_input} tokens，超出上下文预算"
+            ), saved_file_path
+
         file_id = upload_file(temp_file_path, api_key=api_key, base_url=base_url)
         if not file_id:
             return False, "文件上传失败", saved_file_path
 
-        answer = chat_with_file(file_id, question, api_key=api_key, base_url=base_url,
-                                model=model, system_prompt=system_prompt,
-                                temperature=temperature, max_tokens=max_tokens, top_p=top_p)
-        if not answer:
-            return False, "模型对话失败", saved_file_path
+        result = chat_with_file_result(
+            file_id, question, api_key=api_key, base_url=base_url,
+            model=model, system_prompt=system_prompt,
+            temperature=temperature, max_tokens=max_tokens, top_p=top_p,
+        )
+        _notify_result(result_callback, result)
+        if not result.success:
+            return False, result.error_message or "模型对话失败", saved_file_path
 
-        return True, answer, saved_file_path
+        return True, result.content, saved_file_path
 
     finally:
+        if file_id:
+            delete_file(file_id, api_key=api_key, base_url=base_url)
         # 清理临时文件
         if temp_file_path and os.path.exists(temp_file_path):
             try:
@@ -266,25 +429,45 @@ def process_text_file(file_path: str, question: str, api_key: str,
                       base_url: str = _DEFAULT_BASE_URL,
                       model: str = "qwen-long", system_prompt: str = "",
                       temperature: float = 0.7, max_tokens: int = 4096,
-                      top_p: float = 1.0) -> Tuple[bool, str, None]:
+                      top_p: float = 1.0,
+                      context_window: int = 131072,
+                      result_callback: Optional[Callable[[LLMResult], None]] = None
+                      ) -> Tuple[bool, str, None]:
+    file_id = None
     try:
         if not os.path.exists(file_path):
             return False, f"文件不存在: {file_path}", None
+
+        with open(file_path, 'r', encoding='utf-8') as source_file:
+            estimated_input = estimate_tokens(
+                system_prompt + question + source_file.read()
+            )
+        if estimated_input + max_tokens > context_window:
+            return False, (
+                f"输入内容预计 {estimated_input} tokens，超出上下文预算"
+            ), None
 
         file_id = upload_file(file_path, api_key=api_key, base_url=base_url)
         if not file_id:
             return False, "文件上传失败", None
 
-        answer = chat_with_file(file_id, question, api_key=api_key, base_url=base_url,
-                                model=model, system_prompt=system_prompt,
-                                temperature=temperature, max_tokens=max_tokens, top_p=top_p)
-        if not answer:
-            return False, "模型对话失败", None
+        result = chat_with_file_result(
+            file_id, question, api_key=api_key, base_url=base_url,
+            model=model, system_prompt=system_prompt,
+            temperature=temperature, max_tokens=max_tokens, top_p=top_p,
+        )
+        _notify_result(result_callback, result)
+        if not result.success:
+            return False, result.error_message or "模型对话失败", None
 
-        return True, answer, None
+        return True, result.content, None
 
     except Exception as e:
-        return False, f"处理文本文件失败: {str(e)}", None
+        error_kind, error_message = _stable_request_error(e)
+        return False, f"处理文本文件失败 ({error_kind}): {error_message}", None
+    finally:
+        if file_id:
+            delete_file(file_id, api_key=api_key, base_url=base_url)
 
 
 def chat_with_tools(
@@ -299,12 +482,44 @@ def chat_with_tools(
     model: str = "qwen-plus",
     max_iterations: int = 5
 ) -> Tuple[str, list, list]:
+    client = None
+    try:
+        client = OpenAI(api_key=api_key, base_url=base_url)
+        return _chat_with_tools_impl(
+            question=question,
+            tools=tools,
+            tool_handlers=tool_handlers,
+            api_key=api_key,
+            base_url=base_url,
+            system_prompt=system_prompt,
+            conversation_history=conversation_history,
+            model=model,
+            max_iterations=max_iterations,
+            _client=client,
+        )
+    except Exception as exc:
+        _, error_message = _stable_request_error(exc)
+        return error_message, list(conversation_history or []), []
+    finally:
+        _close_client(client)
+
+
+def _chat_with_tools_impl(
+    question: str,
+    tools: list,
+    tool_handlers: dict,
+    *,
+    api_key: str,
+    base_url: str = _DEFAULT_BASE_URL,
+    system_prompt: str = None,
+    conversation_history: list = None,
+    model: str = "qwen-plus",
+    max_iterations: int = 5,
+    _client=None,
+) -> Tuple[str, list, list]:
     import json
 
-    client = OpenAI(
-        api_key=api_key,
-        base_url=base_url,
-    )
+    client = _client
     
     # 初始化消息历史
     messages = []
@@ -388,7 +603,7 @@ def chat_with_tools(
                             print(f"    工具执行成功")
                             
                         except Exception as e:
-                            error_msg = f"工具执行失败: {str(e)}"
+                            error_msg = "工具执行失败"
                             print(f"    {error_msg}")
                             
                             messages.append({
@@ -418,7 +633,8 @@ def chat_with_tools(
                 return final_answer, messages, tool_calls_log
         
         except Exception as e:
-            error_msg = f"模型调用失败: {str(e)}"
+            _, stable_message = _stable_request_error(e)
+            error_msg = f"模型调用失败: {stable_message}"
             print(f"[错误] {error_msg}")
             return error_msg, messages, tool_calls_log
     
@@ -430,21 +646,31 @@ def chat_with_tools(
 
 # ── 直接文本对话（非 DashScope 端点） ──
 
-def chat_direct(text_content: str, system_prompt: str, user_prompt: str,
-                api_key: str, base_url: str, model: str,
-                temperature: float = 0.7, max_tokens: int = 8192,
-                top_p: float = 1.0) -> Optional[str]:
-    """将文本内容内联发送给 LLM（不使用文件上传机制）"""
+def chat_direct_result(text_content: str, system_prompt: str, user_prompt: str,
+                       api_key: str, base_url: str, model: str,
+                       temperature: float = 0.7, max_tokens: int = 8192,
+                       top_p: float = 1.0,
+                       context_window: int = 131072) -> LLMResult:
+    """将文本内联发送给 LLM，并保留完成原因与 usage。"""
     http_client = None
+    client = None
     try:
+        full_user = f"{user_prompt}\n\n---\n## 课件内容\n\n{text_content}"
+        estimated_input = estimate_tokens(system_prompt + full_user)
+        if estimated_input + max_tokens > context_window:
+            return LLMResult(
+                error_kind='context_overflow',
+                error_message=(
+                    f"输入内容预计 {estimated_input} tokens，超出上下文预算"
+                ),
+            )
+
         proxy_url = os.environ.get('HTTPS_PROXY') or os.environ.get('HTTP_PROXY') or os.environ.get('https_proxy') or os.environ.get('http_proxy')
         if proxy_url:
             import httpx
             http_client = httpx.Client(proxy=proxy_url)
 
         client = OpenAI(api_key=api_key, base_url=base_url, http_client=http_client)
-
-        full_user = f"{user_prompt}\n\n---\n## 课件内容\n\n{text_content}"
 
         completion = client.chat.completions.create(
             model=model,
@@ -457,24 +683,44 @@ def chat_direct(text_content: str, system_prompt: str, user_prompt: str,
             top_p=top_p,
         )
 
-        if completion.choices and len(completion.choices) > 0:
-            return completion.choices[0].message.content
-        else:
-            print("错误：响应格式异常，没有找到 choices")
-            return None
+        return _completion_to_result(completion)
 
     except Exception as e:
-        print(f"直接对话异常: {str(e)}")
-        return None
+        error_kind, error_message = _stable_request_error(e)
+        return LLMResult(
+            error_kind=error_kind,
+            error_message=error_message,
+        )
     finally:
-        if http_client:
+        _close_client(client)
+        if http_client and client is None:
             http_client.close()
+
+
+def chat_direct(text_content: str, system_prompt: str, user_prompt: str,
+                api_key: str, base_url: str, model: str,
+                temperature: float = 0.7, max_tokens: int = 8192,
+                top_p: float = 1.0,
+                context_window: int = 131072) -> Optional[str]:
+    """兼容旧接口：成功时返回文本，失败时返回 None。"""
+    result = chat_direct_result(
+        text_content, system_prompt, user_prompt,
+        api_key=api_key, base_url=base_url, model=model,
+        temperature=temperature, max_tokens=max_tokens, top_p=top_p,
+        context_window=context_window,
+    )
+    if not result.success and result.error_message:
+        print(result.error_message)
+    return result.content if result.success else None
 
 
 def process_text_direct(text_path: str, system_prompt: str, user_prompt: str,
                         api_key: str, base_url: str, model: str,
                         temperature: float = 0.7, max_tokens: int = 8192,
-                        top_p: float = 1.0) -> Tuple[bool, str, None]:
+                        top_p: float = 1.0,
+                        context_window: int = 131072,
+                        result_callback: Optional[Callable[[LLMResult], None]] = None
+                        ) -> Tuple[bool, str, None]:
     """读取文本文件内容并直接发送给 LLM"""
     try:
         if not os.path.exists(text_path):
@@ -488,16 +734,18 @@ def process_text_direct(text_path: str, system_prompt: str, user_prompt: str,
 
         print(f"读取文本: {os.path.basename(text_path)} ({len(text_content)} 字符)")
 
-        answer = chat_direct(
+        result = chat_direct_result(
             text_content, system_prompt, user_prompt,
             api_key=api_key, base_url=base_url, model=model,
             temperature=temperature, max_tokens=max_tokens, top_p=top_p,
+            context_window=context_window,
         )
+        _notify_result(result_callback, result)
 
-        if not answer:
-            return False, "模型对话失败", None
+        if not result.success:
+            return False, result.error_message or "模型对话失败", None
 
-        return True, answer, None
+        return True, result.content, None
 
     except Exception as e:
         return False, f"处理文本文件失败: {str(e)}", None

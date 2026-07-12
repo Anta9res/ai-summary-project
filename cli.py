@@ -6,6 +6,8 @@ import argparse
 import sys
 import os
 import re
+from pathlib import Path
+from version import __version__
 # 依赖检查 - 提供友好的错误提示
 def check_dependencies():
     """检查必需的依赖包是否已安装"""
@@ -18,18 +20,13 @@ def check_dependencies():
     try:
         from unstructured.partition.pdf import partition_pdf
     except ImportError:
-        missing.append('unstructured>=0.10.0')
+        missing.append('unstructured[pdf]>=0.18.11,<0.19')
     
     try:
         import pdfminer
     except ImportError:
         missing.append('pdfminer.six>=20221105')
         
-    try:
-        import ocrmypdf
-    except ImportError:
-        pass # Optional dependency, don't fail, just warn if used
-    
     if missing:
         print("\n" + "="*60)
         print("❌ 缺少必需的Python依赖包！")
@@ -38,14 +35,14 @@ def check_dependencies():
         for pkg in missing:
             print(f"  - {pkg}")
         print("\n请执行以下命令安装依赖：\n")
-        print("  方法1（推荐）: pip install -r requirements.txt")
-        print("  方法2（Windows）: 双击运行 install_dependencies.bat")
-        print("  方法3（检查）: python check_dependencies.py")
+        print("  完整安装: pip install -r requirements.txt")
+        print("  仅核心功能: pip install .")
         print("\n" + "="*60 + "\n")
         sys.exit(1)
 
 import qwen_client
 from core.pipeline import Pipeline
+from core.paddleocr_adapter import PaddleOCRAdapter
 from config.config_manager import ConfigManager
 from utils.logger import get_logger
 
@@ -53,8 +50,8 @@ from utils.logger import get_logger
 def create_parser() -> argparse.ArgumentParser:
     """创建命令行参数解析器"""
     parser = argparse.ArgumentParser(
-        prog='fall-network-notes',
-        description='Fall-Network课程笔记生成Pipeline',
+        prog='ai-summary',
+        description='大学课程 PDF 复习笔记生成 Pipeline',
         epilog='示例: python cli.py --input 课件/ --output output/'
     )
     
@@ -119,6 +116,13 @@ def create_parser() -> argparse.ArgumentParser:
         help='API 端点 URL(覆盖 config.yaml 中的 model.base_url)'
     )
 
+    parser.add_argument(
+        '--provider',
+        choices=['opencode', 'dashscope', 'openai_compatible'],
+        default=None,
+        help='模型提供商（用于绑定正确的端点能力和 API key）'
+    )
+
     # 配置文件
     parser.add_argument(
         '--config',
@@ -159,13 +163,13 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--build-kg',
         action='store_true',
-        help='构建知识图谱'
+        help='构建知识图谱（Experimental）'
     )
     
     parser.add_argument(
         '--update-kg',
         action='store_true',
-        help='更新知识图谱（增量添加）'
+        help='更新知识图谱（Experimental，增量添加）'
     )
     
     parser.add_argument(
@@ -183,19 +187,19 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--qa',
         type=str,
-        help='知识库问答（提供问题字符串）'
+        help='知识库问答（Experimental，提供问题字符串）'
     )
     
     parser.add_argument(
         '--qa-interactive',
         action='store_true',
-        help='启动交互式问答模式'
+        help='启动交互式问答模式（Experimental）'
     )
     
     parser.add_argument(
         '--generate-mindmap',
         action='store_true',
-        help='生成思维导图'
+        help='生成笔记目录思维导图（Experimental）'
     )
     
     parser.add_argument(
@@ -257,7 +261,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--version',
         action='version',
-        version='%(prog)s 1.0.0'
+        version=f'%(prog)s {__version__}'
     )
     
     return parser
@@ -295,13 +299,60 @@ def validate_inputs(args) -> bool:
     return True
 
 
+def maybe_offer_single_file_mode(
+    args, adapter_class=PaddleOCRAdapter, stdin=None, input_func=input
+) -> bool:
+    """仅在能力可用且用户明确确认后，为单个大 PDF 启用单文件模式。"""
+    stdin = stdin or sys.stdin
+    pdf_files = [
+        file_name for file_name in os.listdir(args.input)
+        if file_name.lower().endswith('.pdf')
+    ]
+    if len(pdf_files) != 1:
+        return False
+
+    pdf_path = os.path.join(args.input, pdf_files[0])
+    file_size_mb = os.path.getsize(pdf_path) / (1024 * 1024)
+    if file_size_mb <= 5:
+        return False
+
+    capable, reasons = adapter_class.check_capability()
+    if not capable:
+        print(
+            f"ℹ️  检测到单个大PDF ({file_size_mb:.1f}MB)，但 PaddleOCR 能力不完整；"
+            "继续使用常规解析路径。"
+        )
+        for reason in reasons:
+            print(f"   - {reason}")
+        return False
+
+    if not stdin.isatty():
+        print(
+            f"ℹ️  检测到单个大PDF ({file_size_mb:.1f}MB)。当前为非交互环境，"
+            "不会自动切换；如需按章拆分，请显式传入 --single-file。"
+        )
+        return False
+
+    answer = input_func(
+        f"检测到单个大PDF ({file_size_mb:.1f}MB)，是否启用 PaddleOCR 按章拆分？[y/N] "
+    )
+    if answer.strip().lower() in {'y', 'yes'}:
+        args.single_file = True
+        return True
+    return False
+
+
 def run_pipeline(args, config: ConfigManager, logger):
     """运行Pipeline"""
-    # CLI 覆盖 config.yaml 中的模型配置
-    if args.model:
-        config.config['model']['name'] = args.model
-    if args.endpoint:
-        config.config['model']['base_url'] = args.endpoint
+    # CLI 覆盖后按最终 provider/endpoint 重新绑定对应密钥。
+    config.apply_model_overrides(
+        model=args.model, endpoint=args.endpoint, provider=args.provider
+    )
+    is_valid, config_errors = config.validate()
+    if not is_valid:
+        for error in config_errors:
+            logger.error(f"模型配置无效: {error}")
+        return 1
 
     # 创建Pipeline实例
     pipeline = Pipeline(qwen_client, config=config.config)
@@ -389,15 +440,22 @@ def run_pipeline(args, config: ConfigManager, logger):
             logger.error(f"笔记目录不存在: {notes_dir}")
             return 1
         
-        results = pipeline.run_stage(
-            'integrate',
-            notes_dir=notes_dir,
-            output_dir=args.output,
-            verbose=args.verbose and not args.quiet
-        )
+        try:
+            results = pipeline.run_stage(
+                'integrate',
+                notes_dir=notes_dir,
+                output_dir=args.output,
+                verbose=args.verbose and not args.quiet
+            )
+        except Exception as exc:
+            logger.error(f"笔记整合失败: {exc}")
+            return 1
         
-        logger.info("笔记整合完成")
-        return 0
+        if results.get('success', True):
+            logger.info("笔记整合完成")
+            return 0
+        logger.error(f"笔记整合失败: {results.get('error', '未知错误')}")
+        return 1
 
 
 def _build_mindmap_from_notes(notes_dir: str, subject_name: str):
@@ -415,14 +473,16 @@ def _build_mindmap_from_notes(notes_dir: str, subject_name: str):
         G.add_edge(subject_name, chapter_name)
         sections = re.findall(r'^## (.+)$', content, re.MULTILINE)
         for section in sections[:5]:
-            G.add_node(section.strip()[:50], type="section")
-            G.add_edge(chapter_name, section.strip()[:50])
+            section_name = section.strip()[:50]
+            section_node = f"{chapter_name} › {section_name}"
+            G.add_node(section_node, type="section")
+            G.add_edge(chapter_name, section_node)
     return G
 
 
 def _cmd_build_kg(args, logger, kb_manager) -> int:
     logger.info(f"开始构建知识图谱: {args.subject}")
-    print(f"\n📊 构建知识图谱: {args.subject}")
+    print(f"\n📊 构建知识图谱 (Experimental): {args.subject}")
 
     notes_dir = args.input if args.input else os.path.join(args.output, "notes")
     if not os.path.exists(notes_dir):
@@ -430,13 +490,25 @@ def _cmd_build_kg(args, logger, kb_manager) -> int:
         return 1
 
     try:
-        kb_manager.create_kb(
+        create_result = kb_manager.create_kb(
             subject_name=args.subject,
             description=f"Knowledge base for {args.subject}"
         )
-        note_files = [f for f in os.listdir(notes_dir) if f.endswith('.md')]
+        if not create_result.get("success") and not kb_manager.get_kb_info(args.subject):
+            print("❌ 知识库初始化失败")
+            return 1
+        note_files = list(Path(notes_dir).glob("*_笔记.md"))
         print(f"找到 {len(note_files)} 个笔记文件")
-        kb_manager.update_kb(subject_name=args.subject, notes_dir=notes_dir)
+        update_result = kb_manager.update_kb(
+            subject_name=args.subject, notes_dir=notes_dir
+        )
+        if not update_result.get("success"):
+            print(
+                "❌ 知识库构建未完成: "
+                f"status={update_result.get('status', 'failed')}, "
+                f"failed={update_result.get('failed', 0)}"
+            )
+            return 1
 
         info = kb_manager.get_kb_info(args.subject)
         print(f"\n✅ 知识图谱构建完成!")
@@ -463,22 +535,43 @@ def _cmd_update_kg(args, logger, kb_manager) -> int:
 
     try:
         notes_dir = os.path.dirname(args.new_notes) if os.path.dirname(args.new_notes) else "."
-        kb_manager.update_kb(subject_name=args.subject, notes_dir=notes_dir)
-        print(f"✅ 知识图谱更新完成: {args.new_notes}")
+        result = kb_manager.update_kb(
+            subject_name=args.subject,
+            notes_dir=notes_dir,
+            note_files=[args.new_notes],
+        )
+        if not result.get("success"):
+            print(
+                "❌ 知识图谱更新未完成: "
+                f"status={result.get('status', 'failed')}, "
+                f"failed={result.get('failed', 0)}"
+            )
+            return 1
+        print(
+            f"✅ 知识图谱更新完成: {args.new_notes} "
+            f"(新增/替换 {result.get('inserted', 0)}，跳过 {result.get('skipped', 0)})"
+        )
         return 0
     except Exception as e:
         print(f"❌ 更新失败: {e}")
         return 1
 
 
-def _cmd_qa(args, logger, api_key: str = "") -> int:
+def _cmd_qa(args, logger, kg_runtime=None) -> int:
     from extensions.knowledge_graph.qa_system import QASystem
 
     logger.info(f"知识库问答: {args.subject}")
     print(f"\n💬 问答模式: {args.subject}")
 
     try:
-        qa_system = QASystem(api_key=api_key)
+        kg_runtime = kg_runtime or {}
+        model_config = kg_runtime.get("llm", {})
+        qa_system = QASystem(
+            api_key=model_config.get("api_key", ""),
+            model=model_config.get("name", "qwen-plus"),
+            base_url=model_config.get("base_url"),
+            runtime_config={"knowledge_graph": kg_runtime},
+        )
         print(f"问题: {args.qa}")
         print("正在查询...")
         result = qa_system.ask(question=args.qa, subject=args.subject, use_tool=True)
@@ -486,14 +579,17 @@ def _cmd_qa(args, logger, api_key: str = "") -> int:
         print(result['answer'])
         if result.get('sources'):
             print(f"\n📚 来源: {result['sources']}")
-        print(f"质量评分: {result['quality_score']:.2f}")
+        print(f"检索支持度: {result['support_score']:.2f}")
+        if not result.get("supported"):
+            print("⚠️  当前答案没有可验证的知识库检索证据")
+            return 1
         return 0
     except Exception as e:
         print(f"❌ 问答失败: {e}")
         return 1
 
 
-def _cmd_qa_interactive(args, logger, api_key: str = "") -> int:
+def _cmd_qa_interactive(args, logger, kg_runtime=None) -> int:
     from extensions.knowledge_graph.qa_system import QASystem
 
     logger.info(f"启动交互式问答: {args.subject}")
@@ -501,7 +597,14 @@ def _cmd_qa_interactive(args, logger, api_key: str = "") -> int:
     print("输入 'quit' 或 'exit' 退出\n")
 
     try:
-        qa_system = QASystem(api_key=api_key)
+        kg_runtime = kg_runtime or {}
+        model_config = kg_runtime.get("llm", {})
+        qa_system = QASystem(
+            api_key=model_config.get("api_key", ""),
+            model=model_config.get("name", "qwen-plus"),
+            base_url=model_config.get("base_url"),
+            runtime_config={"knowledge_graph": kg_runtime},
+        )
         while True:
             question = input("❓ 你的问题: ").strip()
             if question.lower() in ['quit', 'exit', 'q']:
@@ -515,7 +618,10 @@ def _cmd_qa_interactive(args, logger, api_key: str = "") -> int:
             print(result['answer'])
             if result.get('sources'):
                 print(f"\n📚 来源: {result['sources']}")
-            print(f"质量评分: {result['quality_score']:.2f}\n")
+            print(f"检索支持度: {result['support_score']:.2f}")
+            if not result.get("supported"):
+                print("⚠️  当前答案没有可验证的知识库检索证据")
+            print()
         return 0
     except KeyboardInterrupt:
         print("\n\n再见! 👋")
@@ -529,12 +635,19 @@ def _cmd_generate_mindmap(args, logger) -> int:
     from extensions.mindmap.mindmap_generator import MindmapGenerator
     from extensions.mindmap.visualizer import MindmapVisualizer
 
-    logger.info(f"生成思维导图: {args.subject}")
-    print(f"\n🗺️ 生成思维导图: {args.subject}")
+    logger.info(f"生成笔记目录思维导图 (Experimental): {args.subject}")
+    print(f"\n🗺️ 生成笔记目录思维导图 (Experimental): {args.subject}")
+
+    if args.level != "subject":
+        print("❌ --level chapter 尚未实现；当前只支持 subject")
+        return 1
 
     try:
         notes_dir = args.input if args.input else os.path.join(args.output, "notes")
         G = _build_mindmap_from_notes(notes_dir, args.subject)
+        if len(G.nodes) <= 1:
+            print(f"❌ 没有可用的 *_笔记.md: {notes_dir}")
+            return 1
 
         generator = MindmapGenerator()
         output_dir = os.path.join(args.output, "mindmaps")
@@ -543,10 +656,12 @@ def _cmd_generate_mindmap(args, logger) -> int:
         if args.mindmap_format == 'html':
             visualizer = MindmapVisualizer()
             output_path = os.path.join(output_dir, f"{args.subject}_mindmap.html")
-            visualizer.render_interactive(G, output_path, title=f"{args.subject} Knowledge Map")
+            visualizer.render_interactive(
+                G, output_path, title=f"{args.subject} 笔记目录"
+            )
         else:
             content = generator.generate_from_graph(
-                G, format=args.mindmap_format, title=f"{args.subject} Knowledge Map"
+                G, format=args.mindmap_format, title=f"{args.subject} 笔记目录"
             )
             output_path = os.path.join(output_dir, f"{args.subject}_mindmap.md")
             generator.save_mindmap(content, output_path, format=args.mindmap_format)
@@ -555,8 +670,6 @@ def _cmd_generate_mindmap(args, logger) -> int:
         return 0
     except Exception as e:
         print(f"❌ 生成失败: {e}")
-        import traceback
-        traceback.print_exc()
         return 1
 
 
@@ -576,29 +689,35 @@ def _cmd_kb_info(args, logger, kb_manager) -> int:
             print(f"更新时间: {info.get('updated_at', 'N/A')}")
         else:
             print(f"⚠️  知识库不存在或未初始化")
+            return 1
         return 0
     except Exception as e:
         print(f"❌ 获取信息失败: {e}")
         return 1
 
 
-def run_kg_commands(args, logger, api_key: str = ""):
+def run_kg_commands(args, logger, runtime_config=None):
     from extensions.knowledge_graph.kb_manager import KnowledgeBaseManager
 
     if not args.subject:
         print("❌ 错误: 知识图谱功能需要指定 --subject 参数")
         return 1
 
-    kb_manager = KnowledgeBaseManager()
+    runtime_config = runtime_config or {}
+    kb_manager = None
+    if args.build_kg or args.update_kg or args.kb_info:
+        kb_manager = KnowledgeBaseManager(
+            runtime_config={"knowledge_graph": runtime_config}
+        )
 
     if args.build_kg:
         return _cmd_build_kg(args, logger, kb_manager)
     elif args.update_kg:
         return _cmd_update_kg(args, logger, kb_manager)
     elif args.qa:
-        return _cmd_qa(args, logger, api_key)
+        return _cmd_qa(args, logger, runtime_config)
     elif args.qa_interactive:
-        return _cmd_qa_interactive(args, logger, api_key)
+        return _cmd_qa_interactive(args, logger, runtime_config)
     elif args.generate_mindmap:
         return _cmd_generate_mindmap(args, logger)
     elif args.kb_info:
@@ -642,14 +761,16 @@ def main():
         if not validate_inputs(args):
             return 1
 
-    # 自动检测：单个大PDF自动启用单文件模式
-    if not args.single_file and not is_kg_command:
-        pdf_files = [f for f in os.listdir(args.input) if f.lower().endswith('.pdf')]
-        if len(pdf_files) == 1:
-            file_size_mb = os.path.getsize(os.path.join(args.input, pdf_files[0])) / (1024 * 1024)
-            if file_size_mb > 5:
-                print(f"🔍 检测到单个大PDF ({file_size_mb:.1f}MB)，自动启用单文件模式（按章拆分）\n")
-                args.single_file = True
+    # 单文件模式能力预检；大 PDF 只提示，不再无条件自动切换。
+    if args.single_file and not is_kg_command and args.stage == 'all':
+        capable, reasons = PaddleOCRAdapter.check_capability()
+        if not capable:
+            print("❌ 无法启用 --single-file，PaddleOCR 能力预检失败:")
+            for reason in reasons:
+                print(f"  - {reason}")
+            return 1
+    elif not is_kg_command and args.stage == 'all':
+        maybe_offer_single_file_mode(args)
 
     # 初始化日志
     if not args.no_log:
@@ -664,7 +785,7 @@ def main():
     # 显示启动信息
     if args.verbose and not args.quiet:
         print("\n" + "="*60)
-        print("Fall-Network 课程笔记生成Pipeline v1.0")
+        print(f"AI 课程笔记生成 Pipeline v{__version__}")
         print("="*60)
         print(f"输入目录: {args.input}")
         print(f"输出目录: {args.output}")
@@ -677,7 +798,24 @@ def main():
     try:
         # 如果是知识图谱命令，运行KG命令
         if is_kg_command:
-            return_code = run_kg_commands(args, logger, config.get('model.api_key', ''))
+            needs_model = any(
+                getattr(args, command, False)
+                for command in ('build_kg', 'update_kg', 'qa', 'qa_interactive')
+            )
+            if needs_model:
+                config.apply_kg_llm_overrides(
+                    model=args.model,
+                    endpoint=args.endpoint,
+                    provider=args.provider,
+                )
+                is_valid, config_errors = config.validate_knowledge_graph()
+                if not is_valid:
+                    for error in config_errors:
+                        logger.error(f"模型配置无效: {error}")
+                    return 1
+            return_code = run_kg_commands(
+                args, logger, config.get_knowledge_graph_runtime()
+            )
         else:
             # 否则运行Pipeline
             return_code = run_pipeline(args, config, logger)
