@@ -1,0 +1,54 @@
+name: Bug 报告
+description: 报告可复现的错误或不完整结果
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: 请勿上传 API key、课程课件或包含个人信息的输出。
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      placeholder: 例如 1.5.0 / commit SHA
+    validations:
+      required: true
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: 子系统
+      options:
+        - 核心 Pipeline
+        - PaddleOCR 单文件模式
+        - 配置或 Provider
+        - Experimental 知识库/QA
+        - Experimental 思维导图
+        - 打包或 CI
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 最小复现
+      description: 提供脱敏命令、输入特征和稳定复现步骤。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为与脱敏日志
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已移除密钥、令牌、个人信息和受版权保护的课件内容
+          required: true

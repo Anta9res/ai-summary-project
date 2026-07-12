@@ -2,7 +2,9 @@
 
 > 需求：大型单 PDF 文件（如民法.pdf，26MB，含全部章节）在现有 Pipeline 中被当作"一讲"处理，输出笔记粒度过粗。需为单文件类型提供按章拆分的专用通道。
 >
-> 最后更新：2026-05-09（grill-me 终版）
+> 文档性质：历史设计与决策记录。当前用户契约以 [`README.md`](../README.md) 和实际 CLI 帮助为准；本文代码片段用于解释方案演进，不替代运行文档。
+>
+> 最后同步：2026-07-12（v1.5.0 能力预检与依赖契约）
 
 ## 方案概述
 
@@ -67,7 +69,7 @@ class PaddleOCRAdapter:
       - 结果合并（多批 markdown 拼接）
     """
     
-    # PaddleOCR skill 脚本路径
+    # PaddleOCR skill 脚本路径；PADDLEOCR_SKILL_DIR 可覆盖兼容默认值
     SKILL_DIR = os.path.join(os.path.expanduser("~"), ".claude", "skills", "paddleocr-doc-parsing")
     
     def __init__(self):
@@ -470,10 +472,13 @@ PADDLEOCR_DOC_PARSING_API_URL=<your-paddleocr-api-url>
 PADDLEOCR_ACCESS_TOKEN=<your-paddleocr-access-token>
 ```
 
-首次运行时需要安装 PaddleOCR skill 依赖：
-```bash
-pip install -r ~/.claude/skills/paddleocr-doc-parsing/scripts/requirements.txt
+单文件模式需要安装项目声明的适配器依赖，并通过 `PADDLEOCR_SKILL_DIR` 指向包含 `scripts/vl_caller.py` 与 `scripts/split_pdf.py` 的外部 PaddleOCR skill：
+```powershell
+D:\anaconda3\python.exe -m pip install -e ".[paddleocr]"
+$env:PADDLEOCR_SKILL_DIR = "C:\path\to\paddleocr-doc-parsing"
 ```
+
+CLI 会同时检查 skill 脚本、`pypdfium2`、`PADDLEOCR_DOC_PARSING_API_URL` 和 `PADDLEOCR_ACCESS_TOKEN`；能力不完整时不会进入单文件处理路径。
 
 ## 文件清单
 
@@ -601,7 +606,7 @@ PaddleOCR prunedResult (block_label == "paragraph_title" + 第X章匹配)
 | 章节检测优化 | 已实现 | 三路互补（prunedResult + 正则 + 节复位推断），覆盖无显式"第X章"标题的章节 |
 | LLM 兜底策略 | 遗留 | `--split-strategy llm` 未实现，零检测时提示用户但不可用 |
 | 非中文教材 | 风险 | 正则 fallback 支持 Chapter/Unit/Module，但 prunedResult 可能不适用 |
-| PaddleOCR 依赖安装 | 前置 | 需先 `pip install -r ~/.claude/skills/paddleocr-doc-parsing/scripts/requirements.txt` |
+| PaddleOCR 依赖与能力 | 前置 | 安装项目 `paddleocr` extra，设置 `PADDLEOCR_SKILL_DIR` 及 API 环境变量，并通过 CLI 能力预检 |
 
 ---
 
