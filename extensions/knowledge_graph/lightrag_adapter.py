@@ -28,7 +28,8 @@ class LightRAGAdapter:
     def __init__(
         self,
         working_dir: str = "knowledge_bases",
-        config_path: Optional[str] = None
+        config_path: Optional[str] = None,
+        config: Optional[Dict[str, Any]] = None,
     ):
         """
         初始化LightRAG适配器
@@ -41,22 +42,33 @@ class LightRAGAdapter:
         self.working_dir.mkdir(parents=True, exist_ok=True)
         
         # 加载配置
-        self.config = self._load_config(config_path)
-        
-        # API配置
-        self.api_key = os.getenv('DASHSCOPE_API_KEY') or self.config['model']['api_key']
-        self.base_url = self.config['model'].get('base_url', 
-            'https://dashscope.aliyuncs.com/compatible-mode/v1')
-        self.llm_model = self.config['model'].get('name', 'qwen-long')
-        
-        # Embedding配置
-        self.embedding_model = self.config.get('knowledge_graph', {}).get(
-            'embedding_model', {}).get('model', 'text-embedding-v3')
-        
-        # OpenAI客户端
+        self.config = config if config is not None else self._load_config(config_path)
+
+        kg_config = self.config.get('knowledge_graph', {})
+        llm_config = kg_config.get('llm')
+        embedding_config = kg_config.get('embedding')
+        if not llm_config or not embedding_config:
+            raise ValueError(
+                "知识库运行配置必须显式包含 knowledge_graph.llm 和 "
+                "knowledge_graph.embedding"
+            )
+
+        self.api_key = llm_config.get('api_key', '')
+        self.base_url = llm_config.get('base_url', '')
+        self.llm_model = llm_config.get('name', '')
+        self.embedding_api_key = embedding_config.get('api_key', '')
+        self.embedding_base_url = embedding_config.get('base_url', '')
+        self.embedding_model = embedding_config.get('name', '')
+        self.embedding_dimension = embedding_config.get('dimension', 1024)
+
+        # LLM 与 Embedding 使用两个显式客户端，禁止端点或密钥串用。
         self.client = OpenAI(
             api_key=self.api_key,
             base_url=self.base_url
+        )
+        self.embedding_client = OpenAI(
+            api_key=self.embedding_api_key,
+            base_url=self.embedding_base_url,
         )
         
         # LightRAG实例缓存（按学科）
@@ -103,14 +115,14 @@ class LightRAGAdapter:
         """创建Embedding函数"""
         async def embedding_func(texts: List[str]) -> List[List[float]]:
             """Embedding函数（通义千问）"""
-            response = self.client.embeddings.create(
+            response = self.embedding_client.embeddings.create(
                 model=self.embedding_model,
                 input=texts
             )
             return [item.embedding for item in response.data]
         
         # 添加embedding_dim属性
-        embedding_func.embedding_dim = 1024  # text-embedding-v3
+        embedding_func.embedding_dim = self.embedding_dimension
         
         return embedding_func
     
@@ -162,7 +174,9 @@ class LightRAGAdapter:
     def insert(
         self,
         subject_name: str,
-        content: str
+        content: str,
+        document_id: Optional[str] = None,
+        file_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         插入内容到知识库
@@ -170,21 +184,92 @@ class LightRAGAdapter:
         Args:
             subject_name: 学科名称
             content: 要插入的内容
+            document_id: 稳定文档标识，用于安全替换同一笔记
+            file_path: 来源文件路径，用于检索引用
             
         Returns:
             插入结果
         """
-        rag = self.get_or_create_rag(subject_name)
-        
         import asyncio
-        async def insert_async():
-            await rag.ainsert(content)
-        
+
         try:
-            asyncio.run(insert_async())
-            return {"success": True, "subject": subject_name}
-        except Exception as e:
-            return {"success": False, "subject": subject_name, "error": str(e)}
+            # 初始化存储本身管理同步事件循环，必须在 insert_async 外完成。
+            rag = self.get_or_create_rag(subject_name)
+
+            async def insert_async():
+                track_id = await rag.ainsert(
+                    content,
+                    ids=document_id,
+                    file_paths=file_path,
+                )
+                statuses = await rag.aget_docs_by_track_id(track_id)
+                return track_id, statuses
+
+            track_id, statuses = asyncio.run(insert_async())
+            status_values = [
+                getattr(getattr(item, "status", None), "value", None)
+                or getattr(item, "status", None)
+                for item in statuses.values()
+            ]
+            if not status_values or any(
+                status != "processed" for status in status_values
+            ):
+                return {
+                    "success": False,
+                    "status": "processing_failed",
+                    "subject": subject_name,
+                    "track_id": track_id,
+                }
+            return {
+                "success": True,
+                "status": "processed",
+                "subject": subject_name,
+                "track_id": track_id,
+            }
+        except Exception:
+            return {
+                "success": False,
+                "status": "request_failed",
+                "subject": subject_name,
+                "error": "知识库文档插入失败",
+            }
+
+    def delete_document(
+        self, subject_name: str, document_id: str
+    ) -> Dict[str, Any]:
+        """删除稳定 ID 对应的文档，供更新同名笔记时替换旧版本。"""
+        import asyncio
+
+        try:
+            rag = self.get_or_create_rag(subject_name)
+
+            async def delete_async():
+                return await rag.adelete_by_doc_id(document_id)
+
+            try:
+                result = asyncio.run(delete_async())
+            except RuntimeError:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                try:
+                    result = loop.run_until_complete(delete_async())
+                finally:
+                    loop.close()
+            status = getattr(result, "status", "failure")
+            return {
+                "success": status in {"success", "not_found"},
+                "subject": subject_name,
+                "document_id": document_id,
+                "status": status,
+            }
+        except Exception:
+            return {
+                "success": False,
+                "subject": subject_name,
+                "document_id": document_id,
+                "status": "failure",
+                "error": "知识库文档删除失败",
+            }
     
     def query(
         self,

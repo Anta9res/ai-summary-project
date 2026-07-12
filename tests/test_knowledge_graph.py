@@ -7,6 +7,11 @@ import os
 import sys
 from pathlib import Path
 import time
+from functools import wraps
+import pytest
+
+
+pytestmark = pytest.mark.external
 
 # 添加项目根目录到路径
 project_root = Path(__file__).parent.parent
@@ -28,6 +33,31 @@ class TestConfig:
     ]
 
 
+@pytest.fixture(scope="module")
+def external_sandbox(tmp_path_factory):
+    return tmp_path_factory.mktemp("knowledge-graph-external")
+
+
+@pytest.fixture(autouse=True)
+def isolate_external_test_outputs(external_sandbox, monkeypatch):
+    """显式运行 external 测试时也不写入仓库中的 tracked 产物。"""
+    monkeypatch.setattr(
+        TestConfig, "TEST_OUTPUT_DIR", external_sandbox / "kg-output"
+    )
+    monkeypatch.chdir(external_sandbox)
+
+
+def require_true(test_func):
+    """让旧式布尔返回测试在 pytest 下真正失败。"""
+    @wraps(test_func)
+    def wrapper(*args, **kwargs):
+        result = test_func(*args, **kwargs)
+        assert result is True, f"{test_func.__name__} 返回失败"
+        return None
+    return wrapper
+
+
+@require_true
 def test_environment_setup():
     """测试1：环境准备"""
     print("\n" + "="*60)
@@ -64,6 +94,7 @@ def test_environment_setup():
     return True
 
 
+@require_true
 def test_kb_build():
     """测试2：知识图谱构建"""
     print("\n" + "="*60)
@@ -143,6 +174,7 @@ def test_kb_build():
         return False
 
 
+@require_true
 def test_kb_retrieval():
     """测试3：知识库检索"""
     print("\n" + "="*60)
@@ -195,6 +227,7 @@ def test_kb_retrieval():
         return False
 
 
+@require_true
 def test_qa_system():
     """测试4：问答系统"""
     print("\n" + "="*60)
@@ -224,11 +257,11 @@ def test_qa_system():
                 
                 answer = result['answer']
                 sources = result.get('sources', '')
-                score = result['quality_score']
+                score = result['support_score']
                 
                 print(f"  答案: {answer[:100]}...")
                 print(f"  来源: {sources[:50] if sources else 'None'}...")
-                print(f"  质量分数: {score:.2f}")
+                print(f"  检索支持度: {score:.2f}")
                 print(f"  耗时: {qa_time:.2f}秒\n")
                 
                 results.append({
@@ -251,10 +284,10 @@ def test_qa_system():
         
         print(f"问答系统统计:")
         print(f"  成功率: {successful}/{len(results)} ({successful/len(results)*100:.1f}%)")
-        print(f"  平均质量分数: {avg_score:.2f}")
+        print(f"  平均检索支持度: {avg_score:.2f}")
         
         if avg_score < 0.85:
-            print(f"  ⚠️  警告: 平均质量分数低于0.85")
+            print(f"  ⚠️  警告: 平均检索支持度低于0.85")
         
         # 导出结果
         output_file = TestConfig.TEST_OUTPUT_DIR / "qa_test_results.json"
@@ -273,6 +306,7 @@ def test_qa_system():
         return False
 
 
+@require_true
 def test_mindmap_generation():
     """测试5：思维导图生成"""
     print("\n" + "="*60)
@@ -325,6 +359,7 @@ def test_mindmap_generation():
         return False
 
 
+@require_true
 def test_multi_subject():
     """测试6：多学科场景"""
     print("\n" + "="*60)
@@ -358,6 +393,7 @@ def test_multi_subject():
         return False
 
 
+@require_true
 def test_error_handling():
     """测试7：异常处理"""
     print("\n" + "="*60)
@@ -389,7 +425,7 @@ def test_error_handling():
                 subject=TestConfig.TEST_SUBJECT,
                 use_tool=False
             )
-            score = result['quality_score']
+            score = result['support_score']
             print(f"✅ 空查询处理: score={score}")
         except Exception as e:
             print(f"✅ 正确拒绝空查询: {type(e).__name__}")
@@ -445,7 +481,7 @@ def main():
     
     for test_name, test_func in tests:
         try:
-            result = test_func()
+            result = getattr(test_func, "__wrapped__", test_func)()
             results[test_name] = result
         except Exception as e:
             print(f"\n❌ 测试崩溃: {test_name}")

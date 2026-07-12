@@ -1,6 +1,6 @@
-"""
-Knowledge Graph Module
-基于LightRAG的知识图谱构建与检索模块
+"""Experimental：基于 LightRAG 的知识库构建与检索扩展。
+
+该模块不属于核心笔记 Pipeline 的稳定 API，接口和存储格式可能调整。
 """
 
-__version__ = "1.0.0"
+from version import __version__

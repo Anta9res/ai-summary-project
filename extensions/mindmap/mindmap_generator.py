@@ -1,6 +1,6 @@
 """
-Mindmap Generator
-思维导图生成器 - 基于知识图谱生成多格式思维导图
+Mindmap Generator (Experimental)
+将 NetworkX 图渲染为多格式思维导图；CLI 当前传入笔记目录图。
 """
 
 import os
