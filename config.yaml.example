@@ -3,12 +3,15 @@
 
 # 模型配置（默认 kimi-k2.6 / opencode.ai）
 model:
-  provider: "openai"                                   # 模型提供商
+  provider: "opencode"                                 # opencode/dashscope/openai_compatible
   name: "kimi-k2.6"                                   # 模型名称
   api_key: ""                                         # ⚠️ 留空，从环境变量读取
   base_url: "https://opencode.ai/zen/go/v1"           # API 端点 URL
   temperature: 0.7                                    # 温度参数 (0.0-1.0)
   max_tokens: 8192                                    # 最大输出 token 数（推理模型）
+  context_window: 131072                              # 上下文窗口（必须大于 max_tokens）
+  input_cost_per_million: null                        # 可选：每百万输入 token 成本
+  output_cost_per_million: null                       # 可选：每百万输出 token 成本
   top_p: 1.0                                          # 核采样参数
 
 # 提示词配置
@@ -27,6 +30,20 @@ output:
   structure: "by_subject"                            # 输出结构：by_subject/by_date
   keep_intermediate: true                            # 保留中间文件
 
+# 实验性知识库配置：LLM 与 Embedding 必须分别声明，禁止隐式跨 provider 回退
+knowledge_graph:
+  llm:
+    provider: "dashscope"
+    name: "qwen-plus"
+    api_key: ""                                      # KG_LLM_API_KEY
+    base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+  embedding:
+    provider: "dashscope"
+    name: "text-embedding-v3"
+    api_key: ""                                      # KG_EMBEDDING_API_KEY
+    base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    dimension: 1024
+
 # 日志配置
 logging:
   level: "INFO"                                      # DEBUG/INFO/WARNING/ERROR
@@ -36,6 +53,7 @@ logging:
 # 环境变量优先级说明：
 # API密钥可通过以下方式配置（优先级从高到低）：
 # 1. 环境变量 OPENCODE_API_KEY / DASHSCOPE_API_KEY / API_KEY
+#    知识库可分别设置 KG_LLM_API_KEY / KG_EMBEDDING_API_KEY
 # 2. config.yaml 中的 model.api_key
 # 3. 命令行参数 --model / --endpoint
 
@@ -50,11 +68,11 @@ logging:
 #   max_tokens: 4096
 #   top_p: 1.0
 # 然后在 .env 中设置 DASHSCOPE_API_KEY=your_key
-# 默认未检测到 OPENCODE_API_KEY 时自动回退到此配置
+# 不会自动跨 provider 回退；请显式选择 provider 并设置对应密钥
 
 # ── 使用其他 OpenAI 兼容端点 ──
 # model:
-#   provider: "openai"
+#   provider: "openai_compatible"
 #   name: "<模型名>"
 #   api_key: ""
 #   base_url: "<API端点URL>"

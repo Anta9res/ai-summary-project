@@ -8,12 +8,14 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 import json
+import re
 
 # 添加项目根目录到路径
 project_root = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(project_root))
 
 from extensions.knowledge_graph.lightrag_adapter import LightRAGAdapter
+from config.config_manager import ConfigManager
 
 
 class KBRetrievalTool:
@@ -22,15 +24,98 @@ class KBRetrievalTool:
     提供向量检索、图谱检索和混合检索功能
     """
     
-    def __init__(self, storage_dir: str = "knowledge_bases"):
+    def __init__(
+        self,
+        storage_dir: str = "knowledge_bases",
+        runtime_config: Optional[Dict[str, Any]] = None,
+    ):
         """
         初始化检索工具
         
         Args:
             storage_dir: 知识库存储目录
         """
-        self.adapter = LightRAGAdapter(working_dir=storage_dir)
+        if runtime_config is None:
+            runtime_config = ConfigManager().config
+        self.adapter = LightRAGAdapter(
+            working_dir=storage_dir,
+            config=runtime_config,
+        )
         self.storage_dir = storage_dir
+
+    @staticmethod
+    def _has_evidence(raw_result: Any) -> bool:
+        """识别 LightRAG 的空值和已知“无结果”哨兵。"""
+        if raw_result is None:
+            return False
+        if isinstance(raw_result, str):
+            normalized = re.sub(r"\s+", " ", raw_result).strip().lower()
+            normalized = normalized.rstrip(".!。！")
+            if "[no-context]" in normalized:
+                return False
+            no_result_messages = {
+                "no relevant information found",
+                "no relevant context found",
+                "no relevant information was found",
+                "no results found",
+                "no relevant document chunks found",
+                "no relevant context found for the query",
+                "query returned no results",
+            }
+            return bool(normalized) and normalized not in no_result_messages
+        if isinstance(raw_result, dict):
+            return bool(raw_result) and any(
+                KBRetrievalTool._has_evidence(value)
+                for value in raw_result.values()
+            )
+        if isinstance(raw_result, (list, tuple, set)):
+            return any(KBRetrievalTool._has_evidence(item) for item in raw_result)
+        return bool(raw_result)
+
+    @staticmethod
+    def _build_result(
+        raw_result: Any,
+        *,
+        mode: str,
+        query: str,
+        subject: str,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        """把适配器结果转换为明确的 found/no_results 契约。"""
+        evidence = raw_result.strip() if isinstance(raw_result, str) else raw_result
+        base = {
+            "mode": mode,
+            "query": query,
+            "subject": subject,
+            **extra,
+        }
+        if not KBRetrievalTool._has_evidence(evidence):
+            return {
+                **base,
+                "success": False,
+                "status": "no_results",
+                "result": "",
+            }
+        return {
+            **base,
+            "success": True,
+            "status": "found",
+            "result": evidence,
+        }
+
+    @staticmethod
+    def _error_result(
+        *, mode: str, query: str, subject: str, error_kind: str = "retrieval_error"
+    ) -> Dict[str, Any]:
+        return {
+            "success": False,
+            "status": "error",
+            "mode": mode,
+            "query": query,
+            "subject": subject,
+            "error_kind": error_kind,
+            "error": "知识库检索失败",
+        }
     
     def get_tool_definition(self) -> Dict[str, Any]:
         """
@@ -100,22 +185,17 @@ class KBRetrievalTool:
                 only_need_context=True
             )
             
-            return {
-                "success": True,
-                "mode": "vector",
-                "query": query,
-                "subject": subject,
-                "result": result if result else "No relevant information found.",
-                "top_k": top_k
-            }
-        except Exception as e:
-            return {
-                "success": False,
-                "mode": "vector",
-                "query": query,
-                "subject": subject,
-                "error": str(e)
-            }
+            return self._build_result(
+                result,
+                mode="vector",
+                query=query,
+                subject=subject,
+                top_k=top_k,
+            )
+        except Exception:
+            return self._error_result(
+                mode="vector", query=query, subject=subject
+            )
     
     def graph_search(
         self,
@@ -143,22 +223,17 @@ class KBRetrievalTool:
                 only_need_context=False
             )
             
-            return {
-                "success": True,
-                "mode": "graph",
-                "query": query,
-                "subject": subject,
-                "result": result if result else "No relevant information found.",
-                "depth": depth
-            }
-        except Exception as e:
-            return {
-                "success": False,
-                "mode": "graph",
-                "query": query,
-                "subject": subject,
-                "error": str(e)
-            }
+            return self._build_result(
+                result,
+                mode="graph",
+                query=query,
+                subject=subject,
+                depth=depth,
+            )
+        except Exception:
+            return self._error_result(
+                mode="graph", query=query, subject=subject
+            )
     
     def hybrid_search(
         self,
@@ -186,22 +261,17 @@ class KBRetrievalTool:
                 only_need_context=False
             )
             
-            return {
-                "success": True,
-                "mode": "hybrid",
-                "query": query,
-                "subject": subject,
-                "result": result if result else "No relevant information found.",
-                "top_k": top_k
-            }
-        except Exception as e:
-            return {
-                "success": False,
-                "mode": "hybrid",
-                "query": query,
-                "subject": subject,
-                "error": str(e)
-            }
+            return self._build_result(
+                result,
+                mode="hybrid",
+                query=query,
+                subject=subject,
+                top_k=top_k,
+            )
+        except Exception:
+            return self._error_result(
+                mode="hybrid", query=query, subject=subject
+            )
     
     def search(
         self,
@@ -236,21 +306,16 @@ class KBRetrievalTool:
                     mode="global",
                     only_need_context=False
                 )
-                result = {
-                    "success": True,
-                    "mode": "global",
-                    "query": query,
-                    "subject": subject,
-                    "result": answer if answer else "No relevant information found."
-                }
-            except Exception as e:
-                result = {
-                    "success": False,
-                    "mode": "global",
-                    "query": query,
-                    "subject": subject,
-                    "error": str(e)
-                }
+                result = self._build_result(
+                    answer,
+                    mode="global",
+                    query=query,
+                    subject=subject,
+                )
+            except Exception:
+                result = self._error_result(
+                    mode="global", query=query, subject=subject
+                )
         else:  # hybrid
             result = self.hybrid_search(query, subject, top_k)
         

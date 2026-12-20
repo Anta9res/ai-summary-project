@@ -1,5 +1,33 @@
 # Changelog
 
+## v1.5.0 — 可靠性交付与工程化基线 (2026-07-12)
+
+### 核心 Pipeline
+
+- 统一 `success/status`、失败文件和 CLI 非零退出码；部分失败不再覆盖完整聚合物。
+- 识别模型截断、空内容和不可恢复结构错误；警告与发布门禁分离。
+- PDF、笔记和 PaddleOCR 缓存加入源文件、配置和产物完整性校验。
+- 原子发布单篇笔记、聚合文档、配置和运行 manifest。
+- 上传课件在成功、失败和异常路径均尝试远端清理；日志和 manifest 不暴露密钥或原始 provider 错误体。
+- 直接模式增加上下文预算、usage 与可选费用估算。
+
+### 应试语义与 Experimental 扩展
+
+- 没有大纲、真题或教师明确提示及可追溯定位时，确定性考试措辞会降级为课件重点、可能考点或题型推测。
+- 知识库、QA 和思维导图统一标记为 Experimental。
+- QA 用“检索支持度”替代伪正确率；LightRAG no-context 哨兵不再生成虚假来源。
+- 知识库导入按文档 hash 幂等，记录失败与待清理状态；旧 schema 安全拒绝增量更新。
+- KG LLM 与 Embedding 使用独立显式路由和专用密钥。
+- CLI 思维导图明确为笔记目录图；普通与聚类 HTML 均内联静态资源。
+
+### 测试、打包和 GitHub
+
+- 默认 pytest 完全离线，真实外部服务测试使用 `external` marker 显式隔离。
+- `pyproject.toml` 成为唯一依赖源，按 PaddleOCR、PPT、KG、Mindmap 和开发能力拆分 extras。
+- wheel 包含 `cli.py`、`qwen_client.py` 和运行包，排除 tests/scripts；新增 clean-wheel 产物级 smoke test。
+- 版本统一为 `1.5.0`，补充 MIT LICENSE、Windows CI、Dependabot、CODEOWNERS、Issue/PR 模板、SECURITY 和 CONTRIBUTING。
+- 保留根 `python cli.py` 与顶层导入兼容；`src/ai_summary/` 迁移留到下一大版本分阶段完成。
+
 ## v1.4.0 — 章节检测三路互补 (2026-05-14)
 
 ### 功能 — 节复位推断（策略3）

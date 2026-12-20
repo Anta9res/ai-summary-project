@@ -1,6 +1,6 @@
-"""
-Mindmap Module
-基于知识图谱的思维导图生成模块
+"""Experimental：思维导图渲染扩展。
+
+CLI 当前生成的是笔记目录视图，不是知识图谱实体关系可视化。
 """
 
-__version__ = "1.0.0"
+from version import __version__

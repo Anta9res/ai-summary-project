@@ -15,6 +15,7 @@ project_root = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(project_root))
 
 from extensions.knowledge_graph.retrieval_tool import KBRetrievalTool
+from config.config_manager import ConfigManager
 import qwen_client
 
 
@@ -27,12 +28,24 @@ class QASystem:
     def __init__(
         self,
         storage_dir: str = "knowledge_bases",
-        model: str = "qwen-plus",
-        api_key: str = ""
+        model: Optional[str] = None,
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+        runtime_config: Optional[Dict[str, Any]] = None,
     ):
-        self.retrieval_tool = KBRetrievalTool(storage_dir=storage_dir)
-        self.model = model
-        self.api_key = api_key
+        if runtime_config is None:
+            kg_runtime = ConfigManager().get_knowledge_graph_runtime()
+            runtime_config = {"knowledge_graph": kg_runtime}
+        llm_route = runtime_config.get("knowledge_graph", {}).get("llm", {})
+        self.retrieval_tool = KBRetrievalTool(
+            storage_dir=storage_dir,
+            runtime_config=runtime_config,
+        )
+        self.model = model or llm_route.get("name", "")
+        self.api_key = api_key or llm_route.get("api_key", "")
+        self.base_url = (
+            base_url if base_url is not None else llm_route.get("base_url")
+        )
         
         # 对话历史
         self.conversation_history: List[Dict[str, Any]] = []
@@ -94,15 +107,20 @@ class QASystem:
         }
         self.qa_pairs.append(qa_record)
         
-        # 评估答案质量
-        quality = self._evaluate_answer(answer, tool_log)
+        support_score = self._calculate_support_score(tool_log)
+        supported = support_score > 0
+        qa_record["support_score"] = support_score
+        qa_record["supported"] = supported
         
         return {
             "question": question,
             "answer": answer,
             "subject": subject,
             "response_time": response_time,
-            "quality_score": quality,
+            "support_score": support_score,
+            "supported": supported,
+            # 兼容旧结果字段，但不再用启发式长度冒充答案正确性。
+            "quality_score": None,
             "tool_calls": tool_log,
             "sources": self._extract_sources(tool_log)
         }
@@ -139,19 +157,22 @@ Be concise and helpful."""
         
         # 调用模型
         try:
-            answer, history, tool_log = qwen_client.chat_with_tools(
+            chat_kwargs = dict(
                 question=question,
                 tools=tools,
                 tool_handlers=tool_handlers,
                 api_key=self.api_key,
                 system_prompt=system_prompt,
                 conversation_history=self.conversation_history,
-                model=self.model
+                model=self.model,
             )
+            if self.base_url is not None:
+                chat_kwargs["base_url"] = self.base_url
+            answer, history, tool_log = qwen_client.chat_with_tools(**chat_kwargs)
             
             return answer, history, tool_log
-        except Exception as e:
-            error_msg = f"工具调用失败: {str(e)}"
+        except Exception:
+            error_msg = "工具调用失败"
             print(f"[错误] {error_msg}")
             return error_msg, [], []
     
@@ -180,8 +201,10 @@ Be concise and helpful."""
             answer = result.get("result", "No answer found.")
             if result.get("result_with_citation"):
                 answer = result["result_with_citation"]
+        elif result.get("status") == "no_results":
+            answer = "未检索到可支持答案的课件证据。"
         else:
-            answer = f"检索失败: {result.get('error', 'Unknown error')}"
+            answer = "知识库检索失败，当前无法提供有证据支持的答案。"
         
         return answer, [], tool_log
     
@@ -251,48 +274,32 @@ Be concise and helpful."""
             print(f"❌ 导出失败: {e}")
             return False
     
-    def _evaluate_answer(
-        self,
-        answer: str,
-        tool_log: List[Dict]
-    ) -> float:
+    def _calculate_support_score(self, tool_log: List[Dict]) -> float:
         """
-        评估答案质量
+        计算检索支持度，而不是评估答案正确性。
         
         Args:
-            answer: 答案文本
             tool_log: 工具调用日志
             
         Returns:
-            质量分数 (0-1)
+            成功返回非空证据的检索调用比例 (0-1)
         """
-        score = 0.0
-        
-        # 基础分：有答案
-        if answer and len(answer) > 10:
-            score += 0.3
-        
-        # 使用了工具
-        if tool_log:
-            score += 0.2
-            
-            # 工具调用成功
-            successful_calls = sum(
-                1 for log in tool_log
-                if log.get("result", {}).get("success", False)
-            )
-            if successful_calls > 0:
-                score += 0.2
-        
-        # 答案长度合理
-        if 50 <= len(answer) <= 2000:
-            score += 0.15
-        
-        # 包含来源引用
-        if "source" in answer.lower() or "来源" in answer.lower():
-            score += 0.15
-        
-        return min(score, 1.0)
+        retrieval_calls = [
+            log for log in tool_log if log.get("tool") == "search_knowledge_base"
+        ]
+        if not retrieval_calls:
+            return 0.0
+        supported_calls = sum(
+            1
+            for log in retrieval_calls
+            if log.get("result", {}).get("success") is True
+            and bool(log.get("result", {}).get("result"))
+        )
+        return round(supported_calls / len(retrieval_calls), 2)
+
+    def _evaluate_answer(self, answer: str, tool_log: List[Dict]) -> float:
+        """兼容旧内部调用；返回检索支持度，不判断答案质量。"""
+        return self._calculate_support_score(tool_log)
     
     def _extract_sources(self, tool_log: List[Dict]) -> List[str]:
         """
@@ -325,19 +332,19 @@ Be concise and helpful."""
             return {
                 "total_questions": 0,
                 "average_response_time": 0,
-                "average_quality_score": 0,
+                "average_support_score": 0,
+                "average_quality_score": None,
                 "tool_usage_rate": 0
             }
         
         total = len(self.qa_pairs)
         avg_time = sum(qa["response_time"] for qa in self.qa_pairs) / total
         
-        # 计算平均质量分
-        quality_scores = [
-            self._evaluate_answer(qa["answer"], qa.get("tool_calls", []))
+        support_scores = [
+            self._calculate_support_score(qa.get("tool_calls", []))
             for qa in self.qa_pairs
         ]
-        avg_quality = sum(quality_scores) / len(quality_scores) if quality_scores else 0
+        avg_support = sum(support_scores) / len(support_scores) if support_scores else 0
         
         # 工具使用率
         tool_usage = sum(1 for qa in self.qa_pairs if qa.get("use_tool")) / total
@@ -345,7 +352,8 @@ Be concise and helpful."""
         return {
             "total_questions": total,
             "average_response_time": round(avg_time, 2),
-            "average_quality_score": round(avg_quality, 2),
+            "average_support_score": round(avg_support, 2),
+            "average_quality_score": None,
             "tool_usage_rate": round(tool_usage, 2)
         }
 
@@ -378,7 +386,7 @@ def main():
     )
     print(f"\n答案: {result1['answer'][:200]}...")
     print(f"响应时间: {result1['response_time']:.2f}s")
-    print(f"质量分数: {result1['quality_score']:.2f}")
+    print(f"检索支持度: {result1['support_score']:.2f}")
     print(f"来源: {result1['sources']}")
     
     # 测试单个问题（直接检索）
@@ -390,7 +398,7 @@ def main():
     )
     print(f"\n答案: {result2['answer'][:200]}...")
     print(f"响应时间: {result2['response_time']:.2f}s")
-    print(f"质量分数: {result2['quality_score']:.2f}")
+    print(f"检索支持度: {result2['support_score']:.2f}")
     
     # 统计信息
     print("\n【统计信息】")

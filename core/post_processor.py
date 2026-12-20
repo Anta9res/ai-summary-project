@@ -30,24 +30,84 @@ class PostProcessor:
         content = self.remove_code_block_wrapper(content)
         content = self.clean_trailing_markers(content)
         content = self.fix_latex_format(content)  # 🆕 LaTeX格式修复
+        content, downgraded_claims = self.downgrade_unsupported_exam_claims(
+            content
+        )
         
         # 步骤2: 质量检测
         issues = self.quality_check(content, file_path)
         latex_issues = self.check_latex_format(content, file_path)  # 🆕 LaTeX格式检测
         issues.extend(latex_issues)
+        if downgraded_claims:
+            issues.append({
+                'file': file_path,
+                'issue': (
+                    f'发现并降级{downgraded_claims}行缺少考试证据类型或可追溯定位的'
+                    '确定性考试表述'
+                ),
+                'severity': 'warning'
+            })
         
         # 步骤3: 记录问题
         if issues:
             self.quality_issues.extend(issues)
-            quality_passed = False
-        else:
-            quality_passed = True
+        quality_passed = not any(issue['severity'] == 'error' for issue in issues)
         
         # 步骤4: 添加质量标记(如果通过)
         if quality_passed:
             content = self.add_quality_marker(content)
         
         return content, quality_passed
+
+    def downgrade_unsupported_exam_claims(
+        self, content: str
+    ) -> Tuple[str, int]:
+        """降级没有同行可追溯来源的必考、常考和真题断言。"""
+        claim_pattern = re.compile(
+            r'核心必考|必考|常考点|常考|历年真题方向|高频考点|考试重点|'
+            r'(?:考试)?一定会出现|必然(?:会)?考|必然出现'
+        )
+        evidence_type_pattern = re.compile(
+            r'教师明确(?:标注|说明|提示)|教学大纲|历年真题|\d{4}年真题'
+        )
+        evidence_location_pattern = re.compile(
+            r'课件\s*第?\s*\d+\s*页|'
+            r'第\s*[一二三四五六七八九十\d]+\s*章|'
+            r'(?:\d{4}年)?真题\s*第?\s*\d+\s*题|'
+            r'大纲\s*第?\s*[一二三四五六七八九十\d]+'
+        )
+        negative_evidence_pattern = re.compile(
+            r'未提供|没有(?:相关)?|无(?:相关)?(?:真题|大纲|教师提示|证据)|缺少'
+        )
+        replacements = (
+            ('考试一定会出现', '题型推测可能涉及'),
+            ('一定会出现', '可能涉及'),
+            ('必然会考', '可能考查'),
+            ('必然考', '可能考查'),
+            ('必然出现', '可能涉及'),
+            ('核心必考', '课件核心'),
+            ('历年真题方向', '题型推测'),
+            ('高频考点', '可能考点'),
+            ('考试重点', '课件重点'),
+            ('常考点', '可能考点'),
+            ('常考', '可能考查'),
+            ('必考', '可能考点'),
+        )
+        fixed_lines = []
+        changed = 0
+        for line in content.splitlines(keepends=True):
+            has_traceable_exam_evidence = (
+                bool(re.search(r'(?:证据|来源)\s*[:：]', line))
+                and bool(evidence_type_pattern.search(line))
+                and bool(evidence_location_pattern.search(line))
+                and not bool(negative_evidence_pattern.search(line))
+            )
+            if claim_pattern.search(line) and not has_traceable_exam_evidence:
+                for old, new in replacements:
+                    line = line.replace(old, new)
+                changed += 1
+            fixed_lines.append(line)
+        return ''.join(fixed_lines), changed
     
     def fix_markdown_format(self, content: str) -> str:
         """
@@ -172,14 +232,28 @@ class PostProcessor:
             issues.append({
                 'file': file_path,
                 'issue': '内容过短(<500字符),可能不完整',
-                'severity': 'error'
+                'severity': 'warning'
             })
         
-        # 检测3: 标题结构
-        if content.count('##') == 0:
+        # 检测3: 必须包含真实标题和非空正文，不能仅凭 "##" 字符串放行
+        heading_pattern = r'(?m)^#{2,3}(?!#)\s+\S.*$'
+        has_heading = bool(re.search(heading_pattern, content))
+        body = re.sub(r'\A---\s*\n.*?\n---\s*\n?', '', content, flags=re.DOTALL)
+        body = re.sub(r'<!--.*?-->', '', body, flags=re.DOTALL)
+        body = re.sub(r'(?m)^#{1,6}\s*.*$', '', body)
+        body = re.sub(r'(?m)^\s*[-*_]{3,}\s*$', '', body)
+        has_body = bool(re.search(r'[A-Za-z0-9\u4e00-\u9fff]', body))
+
+        if not has_heading:
             issues.append({
                 'file': file_path,
                 'issue': '缺少章节标题(##)',
+                'severity': 'error'
+            })
+        elif not has_body:
+            issues.append({
+                'file': file_path,
+                'issue': '章节标题后缺少可用正文内容',
                 'severity': 'error'
             })
         
@@ -188,7 +262,7 @@ class PostProcessor:
             issues.append({
                 'file': file_path,
                 'issue': '存在代码块包裹问题',
-                'severity': 'error'
+                'severity': 'warning'
             })
         
         # 检测5: 重复段落检测(简单版)
@@ -234,10 +308,10 @@ class PostProcessor:
             添加标记后的内容
         """
         # 在文档开头添加HTML注释标记
-        marker = "<!-- QUALITY_PASSED -->\n"
+        marker = "<!-- FORMAT_CHECK_PASSED -->\n"
         
         # 检查是否已有标记
-        if "QUALITY_PASSED" in content:
+        if "FORMAT_CHECK_PASSED" in content:
             return content
         
         # 在元数据头部后添加标记

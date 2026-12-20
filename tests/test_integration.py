@@ -9,6 +9,10 @@
 import sys
 import os
 import shutil
+import pytest
+
+
+pytestmark = pytest.mark.external
 
 # 添加项目根目录
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -22,11 +26,13 @@ from utils.logger import get_logger
 class IntegrationTest:
     """集成测试类"""
     
-    def __init__(self):
+    def __init__(self, test_output=None, log_dir=None):
         self.project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.test_input = os.path.join(self.project_root, "课件")
-        self.test_output = os.path.join(self.project_root, "output_test")
-        self.logger = get_logger("IntegrationTest", log_dir="logs", console_output=True)
+        self.test_output = test_output or os.path.join(self.project_root, "output_test")
+        self.logger = get_logger(
+            "IntegrationTest", log_dir=log_dir or "logs", console_output=True
+        )
         
     def setup(self):
         """测试前准备"""
@@ -203,7 +209,8 @@ class IntegrationTest:
             assert len(content) > 500, "笔记内容过短"
             
             # 检查是否有质量标记
-            has_quality_mark = '<!-- QUALITY_PASSED -->' in content
+            has_quality_mark = '<!-- FORMAT_CHECK_PASSED -->' in content
+            assert has_quality_mark, "缺少格式门禁通过标记"
             
             print(f"\n检查笔记文件: {note_files[0]}")
             print(f"  文件大小: {len(content)} 字符")
@@ -259,6 +266,13 @@ class IntegrationTest:
         print("="*60)
         
         return passed == total
+
+
+def test_external_pipeline_smoke(tmp_path):
+    assert IntegrationTest(
+        test_output=str(tmp_path / "output"),
+        log_dir=str(tmp_path / "logs"),
+    ).run_all_tests()
 
 
 def main():

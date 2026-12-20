@@ -15,6 +15,7 @@ project_root = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(project_root))
 
 from extensions.mindmap.graph_analyzer import GraphAnalyzer
+from utils.file_utils import atomic_write_text
 
 
 class MindmapVisualizer:
@@ -139,7 +140,9 @@ class MindmapVisualizer:
                 width=width,
                 bgcolor='#ffffff',
                 font_color='#000000',
-                heading=title
+                heading=title,
+                # 生成自包含 HTML，避免在仓库根目录写出 pyvis 的 lib/。
+                cdn_resources='in_line',
             )
             
             # 设置物理引擎
@@ -188,15 +191,15 @@ class MindmapVisualizer:
             # 保存
             output_file = Path(output_path)
             output_file.parent.mkdir(parents=True, exist_ok=True)
-            net.save_graph(str(output_file))
+            atomic_write_text(
+                str(output_file), net.generate_html(), encoding='utf-8'
+            )
             
             print(f"✅ 交互式HTML已保存到: {output_path}")
             return True
             
         except Exception as e:
             print(f"❌ 渲染交互式HTML失败: {e}")
-            import traceback
-            traceback.print_exc()
             return False
     
     def export_pdf(
@@ -324,7 +327,12 @@ class MindmapVisualizer:
         try:
             from pyvis.network import Network
             
-            net = Network(height="750px", width="100%", bgcolor='#ffffff')
+            net = Network(
+                height="750px",
+                width="100%",
+                bgcolor='#ffffff',
+                cdn_resources='in_line',
+            )
             
             # 添加节点（带聚类颜色）
             for node in graph.nodes():
@@ -338,7 +346,9 @@ class MindmapVisualizer:
             # 保存
             output_file = Path(output_path)
             output_file.parent.mkdir(parents=True, exist_ok=True)
-            net.save_graph(str(output_file))
+            atomic_write_text(
+                str(output_file), net.generate_html(), encoding='utf-8'
+            )
             
             print(f"✅ 聚类可视化已保存到: {output_path}")
             return True

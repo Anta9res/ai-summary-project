@@ -5,10 +5,14 @@
 """
 import os
 import time
+import json
+import hashlib
+from urllib.parse import urlsplit
 from datetime import datetime
 from typing import Tuple, Optional, Dict, List
 
 from config.prompts import PromptManager
+from utils.file_utils import atomic_write_text, file_fingerprint
 
 
 class NoteGenerator:
@@ -22,13 +26,22 @@ class NoteGenerator:
         mc = model_config or {}
         self.model_name = mc.get('name', 'kimi-k2.6')
         self.base_url = mc.get('base_url', 'https://opencode.ai/zen/go/v1')
-        self._use_dashscope = not self.base_url or 'dashscope' in self.base_url
+        self.provider = mc.get('provider') or (
+            'dashscope' if not self.base_url or 'dashscope' in self.base_url
+            else 'opencode' if 'opencode' in self.base_url
+            else 'openai_compatible'
+        )
+        self._use_dashscope = self.provider == 'dashscope'
         self.temperature = mc.get('temperature', 0.7)
         self.max_tokens = mc.get('max_tokens', 4096)
         # 推理模型（如 kimi-k2.6）需要更大的 max_tokens，否则推理 token 会挤占输出空间
         if not self._use_dashscope:
             self.max_tokens = mc.get('max_tokens', 8192)
         self.top_p = mc.get('top_p', 1.0)
+        self.context_window = mc.get('context_window', 131072)
+        self.input_cost_per_million = mc.get('input_cost_per_million')
+        self.output_cost_per_million = mc.get('output_cost_per_million')
+        self.reset_usage()
         self.stats = {
             'total': 0,
             'success': 0,
@@ -36,6 +49,31 @@ class NoteGenerator:
             'skipped': 0,
             'failed_files': []
         }
+
+    def reset_usage(self) -> None:
+        self.usage = {
+            'prompt_tokens': 0,
+            'completion_tokens': 0,
+            'total_tokens': 0,
+        }
+
+    def _record_llm_result(self, result) -> None:
+        usage = getattr(result, 'usage', {}) or {}
+        for key in self.usage:
+            value = usage.get(key, 0)
+            if isinstance(value, (int, float)):
+                self.usage[key] += value
+
+    def estimated_cost(self):
+        if (
+            self.input_cost_per_million is None
+            or self.output_cost_per_million is None
+        ):
+            return None
+        return (
+            self.usage['prompt_tokens'] * self.input_cost_per_million
+            + self.usage['completion_tokens'] * self.output_cost_per_million
+        ) / 1_000_000
 
     def get_prompt(self, version: str = "v3.0") -> tuple:
         """
@@ -49,7 +87,10 @@ class NoteGenerator:
         """
         return PromptManager.get_prompt(version)
     
-    def is_already_processed(self, output_path: str) -> bool:
+    def is_already_processed(
+        self, output_path: str, source_path: str = None,
+        prompt_version: str = "v3.0"
+    ) -> bool:
         """
         检查笔记是否已生成(断点续传检测)
         
@@ -59,7 +100,69 @@ class NoteGenerator:
         Returns:
             True表示已处理,应跳过
         """
-        return os.path.exists(output_path)
+        metadata_path = f"{output_path}.meta.json"
+        if (
+            not os.path.isfile(output_path)
+            or not source_path
+            or not os.path.isfile(metadata_path)
+        ):
+            return False
+        try:
+            with open(output_path, 'r', encoding='utf-8') as existing_file:
+                content = existing_file.read()
+        except (OSError, UnicodeError):
+            return False
+
+        if "FORMAT_CHECK_PASSED" not in content:
+            return False
+        try:
+            with open(metadata_path, 'r', encoding='utf-8') as metadata_file:
+                metadata = json.load(metadata_file)
+            expected = {
+                'identity': self._cache_identity(source_path, prompt_version),
+                'artifact': file_fingerprint(output_path),
+            }
+            if metadata != expected:
+                return False
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not self.post_processor:
+            return bool(content.strip())
+
+        _, quality_passed = self.post_processor.process(content, output_path)
+        return quality_passed
+
+    def _cache_identity(self, source_path: str, prompt_version: str) -> dict:
+        system_prompt, user_prompt = self.get_prompt(prompt_version)
+        prompt_digest = hashlib.sha256(
+            f"{system_prompt}\0{user_prompt}".encode('utf-8')
+        ).hexdigest()
+        parsed_endpoint = urlsplit(self.base_url)
+        endpoint_host = parsed_endpoint.hostname or ''
+        if parsed_endpoint.port:
+            endpoint_host = f"{endpoint_host}:{parsed_endpoint.port}"
+        safe_endpoint = (
+            f"{parsed_endpoint.scheme}://{endpoint_host}{parsed_endpoint.path}"
+            if self.base_url
+            else 'dashscope-default'
+        )
+        return {
+            'schema_version': 1,
+            'source': file_fingerprint(source_path),
+            'prompt_version': prompt_version,
+            'prompt_sha256': prompt_digest,
+            'model': {
+                'name': self.model_name,
+                'provider': self.provider,
+                'endpoint_sha256': hashlib.sha256(
+                    safe_endpoint.encode('utf-8')
+                ).hexdigest(),
+                'temperature': self.temperature,
+                'max_tokens': self.max_tokens,
+                'top_p': self.top_p,
+                'context_window': self.context_window,
+            },
+        }
     
     def generate_single_note(
         self, 
@@ -107,6 +210,8 @@ class NoteGenerator:
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
                 top_p=self.top_p,
+                context_window=self.context_window,
+                result_callback=self._record_llm_result,
             )
             if self.base_url:
                 kwargs['base_url'] = self.base_url
@@ -143,12 +248,30 @@ class NoteGenerator:
                     output_path
                 )
                 if verbose and not quality_passed:
-                    print("⚠️  质量检测发现问题,已记录")
+                    print("❌ 质量检查发现阻断问题,不发布笔记")
+                if not quality_passed:
+                    return False, "质量检查未通过，笔记未发布"
             
             # 保存笔记
-            os.makedirs(os.path.dirname(output_path), exist_ok=True)
-            with open(output_path, 'w', encoding='utf-8') as f:
-                f.write(full_content)
+            atomic_write_text(output_path, full_content)
+            source_path = (
+                raw_text_path
+                if raw_text_path and os.path.exists(raw_text_path)
+                else pdf_path
+            )
+            atomic_write_text(
+                f"{output_path}.meta.json",
+                json.dumps(
+                    {
+                        'identity': self._cache_identity(
+                            source_path, prompt_version
+                        ),
+                        'artifact': file_fingerprint(output_path),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+            )
             
             # 统计信息
             if verbose:
@@ -209,6 +332,7 @@ class NoteGenerator:
             处理结果统计
         """
         # 重置统计
+        self.reset_usage()
         if self.post_processor:
             self.post_processor.reset_issues()
         self.stats = {
@@ -216,7 +340,8 @@ class NoteGenerator:
             'success': 0,
             'failed': 0,
             'skipped': 0,
-            'failed_files': []
+            'failed_files': [],
+            'usable_files': [],
         }
         
         if verbose:
@@ -252,10 +377,14 @@ class NoteGenerator:
                 continue
             
             # 断点续传检测
-            if skip_existing and self.is_already_processed(output_path):
+            cache_source = raw_text_path or pdf_path
+            if skip_existing and self.is_already_processed(
+                output_path, cache_source, prompt_version
+            ):
                 if verbose:
                     print("⏭️  跳过(已存在)")
                 self.stats['skipped'] += 1
+                self.stats['usable_files'].append(output_path)
                 continue
             
             # 生成笔记
@@ -270,6 +399,7 @@ class NoteGenerator:
             
             if success:
                 self.stats['success'] += 1
+                self.stats['usable_files'].append(output_path)
             else:
                 if verbose:
                     print(f"❌ 失败: {error}")
@@ -280,6 +410,8 @@ class NoteGenerator:
             if idx < len(pdf_list):
                 time.sleep(2)
         
+        self.stats['usage'] = dict(self.usage)
+        self.stats['estimated_cost'] = self.estimated_cost()
         return self.stats
     
     def get_summary(self) -> str:

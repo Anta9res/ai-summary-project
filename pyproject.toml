@@ -1,29 +1,72 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=68.0", "wheel>=0.43.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-summary-project"
-version = "1.0.0"
+dynamic = ["version"]
+description = "将大学课程 PDF 课件转换为结构化、应试导向复习笔记"
+readme = "README.md"
+license = {file = "LICENSE"}
+authors = [{name = "Anta9res"}]
 requires-python = ">=3.10"
 dependencies = [
     "openai>=1.0.0",
     "pyyaml>=6.0",
-    "unstructured>=0.10.0",
+    "unstructured[pdf]>=0.18.11,<0.19",
     "pdfminer.six>=20221105",
     "python-dotenv>=1.0.0",
-    "python-magic-bin>=0.4.14",
-    "ocrmypdf>=14.0.0",
-    "lightrag-hku>=0.0.1",
-    "chromadb>=0.4.0",
+    "python-magic-bin>=0.4.14; platform_system == 'Windows'",
+    "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+paddleocr = [
+    "pypdfium2>=4.30.0",
+]
+ppt = [
+    "pywin32>=306; platform_system == 'Windows'",
+    "python-pptx>=0.6.23",
+]
+knowledge-graph = [
+    "lightrag-hku>=1.4.9.8,<2",
+]
+mindmap = [
     "networkx>=3.0",
     "pyvis>=0.3.0",
     "matplotlib>=3.5.0",
-    "pillow>=10.0.0",
+]
+dev = [
+    "build>=1.2.0",
+    "pytest>=8.0",
+    "setuptools>=68.0",
+    "wheel>=0.43.0",
+    "tomli>=2.0; python_version < '3.11'",
+]
+all = [
+    "pypdfium2>=4.30.0",
+    "pywin32>=306; platform_system == 'Windows'",
+    "python-pptx>=0.6.23",
+    "lightrag-hku>=1.4.9.8,<2",
+    "networkx>=3.0",
+    "pyvis>=0.3.0",
+    "matplotlib>=3.5.0",
 ]
 
 [project.scripts]
 ai-summary = "cli:main"
 
+[project.urls]
+Homepage = "https://github.com/Anta9res/ai-summary-project"
+Issues = "https://github.com/Anta9res/ai-summary-project/issues"
+
+[tool.setuptools]
+py-modules = ["cli", "qwen_client", "version"]
+
+[tool.setuptools.dynamic]
+version = {attr = "version.__version__"}
+
 [tool.setuptools.packages.find]
 where = ["."]
+include = ["config*", "core*", "extensions*", "utils*"]
+exclude = ["tests*", "scripts*"]

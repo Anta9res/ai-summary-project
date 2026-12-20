@@ -5,6 +5,8 @@ import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import pytest
+
 from core.post_processor import PostProcessor
 
 
@@ -22,6 +24,38 @@ class TestPostProcessor:
         issues = self.pp.quality_check(content, "test.md")
         assert any("<500" in i["issue"] for i in issues)
 
+    def test_short_structured_content_warns_without_blocking(self):
+        content = "## Title\n\nShort but structured."
+
+        result, passed = self.pp.process(content, "test.md")
+
+        assert passed is True
+        assert any(
+            "<500" in issue["issue"] and issue["severity"] == "warning"
+            for issue in self.pp.quality_issues
+        )
+        assert "FORMAT_CHECK_PASSED" in result
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "##",
+            "##   \n",
+            "## 只有标题",
+            "---\nsource: lecture.pdf\n---\n## 只有标题\n",
+        ],
+    )
+    def test_empty_shell_content_is_blocked(self, content):
+        result, passed = self.pp.process(content, "test.md")
+
+        assert passed is False
+        assert "FORMAT_CHECK_PASSED" not in result
+        assert any(
+            issue["severity"] == "error"
+            and ("正文" in issue["issue"] or "章节标题" in issue["issue"])
+            for issue in self.pp.quality_issues
+        )
+
     def test_min_length_ok(self):
         content = "## Title\n\n" + "x" * 600
         issues = self.pp.quality_check(content, "test.md")
@@ -36,6 +70,11 @@ class TestPostProcessor:
         content = "```markdown\n## Title\ncontent\n```\n" + "x" * 600
         issues = self.pp.quality_check(content, "test.md")
         assert any("代码块包裹" in i["issue"] for i in issues)
+        assert all(
+            i["severity"] == "warning"
+            for i in issues
+            if "代码块包裹" in i["issue"]
+        )
 
     def test_duplicate_content_detected(self):
         long_line = "A" * 30
@@ -47,6 +86,51 @@ class TestPostProcessor:
         content = "Content without required markers\n" + "x" * 600
         issues = self.pp.quality_check(content, "test.md")
         assert any("💡" in i["issue"] for i in issues) or any("🔗" in i["issue"] for i in issues)
+
+    def test_unsupported_exam_certainty_is_downgraded_and_warned(self):
+        content = (
+            "### ⭐⭐⭐ 课件核心知识\n\n"
+            "这是核心必考内容，也是历年真题方向和选择题常考点。\n\n"
+            "💡 总结\n\n🔗 关联\n\n" + "x" * 600
+        )
+
+        result, passed = self.pp.process(content, "test.md")
+
+        assert passed is True
+        assert "核心必考" not in result
+        assert "历年真题方向" not in result
+        assert "常考点" not in result
+        assert "可能考点" in result or "题型推测" in result
+        assert any(
+            "确定性考试表述" in issue["issue"]
+            and issue["severity"] == "warning"
+            for issue in self.pp.quality_issues
+        )
+
+    def test_exam_certainty_with_inline_source_is_preserved(self):
+        line = "**必考**（证据：课件第12页，教师明确标注）"
+        fixed, changes = self.pp.downgrade_unsupported_exam_claims(line)
+
+        assert fixed == line
+        assert changes == 0
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "**必考**（证据：课件第12页）",
+            "**必考**（证据：未提供真题，课件第12页）",
+            "考试一定会出现这个知识点。",
+            "这是高频考点和考试重点。",
+        ],
+    )
+    def test_weak_or_negative_exam_evidence_is_downgraded(self, line):
+        fixed, changes = self.pp.downgrade_unsupported_exam_claims(line)
+
+        assert changes == 1
+        assert "必考" not in fixed
+        assert "一定会出现" not in fixed
+        assert "高频考点" not in fixed
+        assert "考试重点" not in fixed
 
     def test_reset_issues_clears_history(self):
         self.pp.quality_issues = [{"file": "x", "issue": "test", "severity": "error"}]
@@ -138,7 +222,7 @@ class TestPostProcessor:
         content = "### ⭐⭐⭐ Core Topic\n\n💡 Summary\n\n🔗 Related\n\n" + "P" * 600
         result, passed = self.pp.process(content, "test.md")
         assert passed
-        assert "QUALITY_PASSED" in result
+        assert "FORMAT_CHECK_PASSED" in result
 
     def test_integration_process_fails_quality(self):
         content = "Too short"

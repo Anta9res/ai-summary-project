@@ -7,10 +7,13 @@ import os
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 import json
+import hashlib
 from datetime import datetime
 import shutil
 
 from extensions.knowledge_graph.lightrag_adapter import LightRAGAdapter
+from config.config_manager import ConfigManager
+from utils.file_utils import atomic_write_text
 
 
 class KnowledgeBaseManager:
@@ -18,11 +21,14 @@ class KnowledgeBaseManager:
     Knowledge Base Manager
     管理多个学科的知识库，提供统一的创建、加载、更新接口
     """
+
+    METADATA_SCHEMA_VERSION = 2
     
     def __init__(
         self,
         storage_dir: str = "knowledge_bases",
-        config_path: Optional[str] = None
+        config_path: Optional[str] = None,
+        runtime_config: Optional[Dict[str, Any]] = None,
     ):
         """
         初始化知识库管理器
@@ -39,12 +45,23 @@ class KnowledgeBaseManager:
         
         # 加载索引
         self.index = self._load_index()
+
+        if runtime_config is None:
+            runtime_config = ConfigManager(config_path).config
         
-        # LightRAG适配器
-        self.adapter = LightRAGAdapter(
-            working_dir=str(self.storage_dir),
-            config_path=config_path
-        )
+        self._adapter = None
+        self._runtime_config = runtime_config
+
+    @property
+    def adapter(self) -> LightRAGAdapter:
+        """按需初始化外部客户端，使 kb-info 等只读命令无需 API key。"""
+        if self._adapter is None:
+            self._adapter = LightRAGAdapter(
+                working_dir=str(self.storage_dir),
+                config_path=self.config_path,
+                config=self._runtime_config,
+            )
+        return self._adapter
     
     def _load_index(self) -> Dict[str, Any]:
         """加载知识库索引"""
@@ -56,8 +73,10 @@ class KnowledgeBaseManager:
     def _save_index(self):
         """保存知识库索引"""
         self.index["last_update"] = datetime.now().isoformat()
-        with open(self.index_file, 'w', encoding='utf-8') as f:
-            json.dump(self.index, f, indent=2, ensure_ascii=False)
+        atomic_write_text(
+            str(self.index_file),
+            json.dumps(self.index, indent=2, ensure_ascii=False),
+        )
     
     def create_kb(
         self,
@@ -96,13 +115,19 @@ class KnowledgeBaseManager:
             "notes_count": 0,
             "entities_count": 0,
             "relations_count": 0,
-            "status": "created"
+            "status": "created",
+            "schema_version": self.METADATA_SCHEMA_VERSION,
+            "imported_documents": {},
+            "failed_documents": {},
+            "pending_deletions": [],
         }
         
         # 保存元数据
         metadata_file = subject_dir / "metadata.json"
-        with open(metadata_file, 'w', encoding='utf-8') as f:
-            json.dump(metadata, f, indent=2, ensure_ascii=False)
+        atomic_write_text(
+            str(metadata_file),
+            json.dumps(metadata, indent=2, ensure_ascii=False),
+        )
         
         # 更新索引
         self.index["knowledge_bases"][subject_name] = {
@@ -117,7 +142,7 @@ class KnowledgeBaseManager:
             print(f"开始从笔记构建知识图谱: {notes_dir}")
             build_result = self.update_kb(subject_name, notes_dir)
             return {
-                "success": True,
+                "success": build_result.get("success", False),
                 "subject": subject_name,
                 "metadata": metadata,
                 "build_result": build_result
@@ -149,6 +174,7 @@ class KnowledgeBaseManager:
         self,
         subject_name: str,
         notes_dir: str,
+        note_files: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         更新知识库（从笔记目录）
@@ -156,60 +182,269 @@ class KnowledgeBaseManager:
         Args:
             subject_name: 学科名称
             notes_dir: 笔记目录
+            note_files: 可选的精确笔记路径列表；省略时只导入 *_笔记.md
 
         Returns:
             更新结果
         """
-        if subject_name not in self.index["knowledge_bases"]:
-            return {
-                "success": False,
-                "error": f"Knowledge base '{subject_name}' not found"
+        def result_contract(
+            *, status: str, success: bool = False, error: str = "",
+            inserted: int = 0, replaced: int = 0, skipped: int = 0,
+            failed: int = 0, total: int = 0, failed_files=None,
+            unresolved: int = 0,
+        ) -> Dict[str, Any]:
+            result = {
+                "success": success,
+                "status": status,
+                "inserted": inserted,
+                "replaced": replaced,
+                "skipped": skipped,
+                "failed": failed,
+                "total": total,
+                "failed_files": failed_files or [],
+                "unresolved": unresolved,
+                "subject": subject_name,
             }
-        
-        notes_path = Path(notes_dir)
-        if not notes_path.exists():
-            return {"success": False, "error": f"Notes directory not found: {notes_dir}"}
+            if error:
+                result["error"] = error
+            return result
 
-        note_files = sorted(notes_path.glob("*.md"))
-        success_count = 0
-        failed_files = []
+        if subject_name not in self.index["knowledge_bases"]:
+            return result_contract(
+                status="failed",
+                error=f"Knowledge base '{subject_name}' not found",
+                failed=1,
+            )
 
-        for note_file in note_files:
-            try:
-                with open(note_file, 'r', encoding='utf-8') as f:
-                    content = f.read()
-                insert_result = self.adapter.insert(subject_name, content)
-                if insert_result.get("success"):
-                    success_count += 1
-                else:
-                    failed_files.append(str(note_file))
-            except Exception as e:
-                failed_files.append(str(note_file))
-
-        result = {
-            "success": success_count,
-            "failed": len(failed_files),
-            "total": len(note_files),
-            "failed_files": failed_files,
-            "subject": subject_name
-        }
-        
-        # 更新元数据
         metadata = self.get_kb_info(subject_name)
-        if metadata:
+        if metadata is None:
+            return result_contract(
+                status="failed",
+                error="Knowledge base metadata not found",
+                failed=1,
+            )
+
+        metadata_file = self.storage_dir / subject_name / "metadata.json"
+
+        def save_metadata() -> None:
             metadata["last_update"] = datetime.now().isoformat()
-            metadata["notes_count"] = result.get("success", 0)
-            metadata["status"] = "ready"
-            
-            metadata_file = self.storage_dir / subject_name / "metadata.json"
-            with open(metadata_file, 'w', encoding='utf-8') as f:
-                json.dump(metadata, f, indent=2, ensure_ascii=False)
-            
-            # 更新索引
-            self.index["knowledge_bases"][subject_name]["status"] = "ready"
+            metadata["notes_count"] = len(metadata.get("imported_documents", {}))
+            atomic_write_text(
+                str(metadata_file),
+                json.dumps(metadata, indent=2, ensure_ascii=False),
+            )
+
+        schema_version = metadata.get("schema_version")
+        has_manifest = isinstance(metadata.get("imported_documents"), dict)
+        if schema_version != self.METADATA_SCHEMA_VERSION:
+            subject_dir = self.storage_dir / subject_name
+            has_storage_artifacts = any(
+                path.name != "metadata.json" for path in subject_dir.iterdir()
+            )
+            is_nonempty_legacy = bool(
+                metadata.get("notes_count", 0)
+                or metadata.get("entities_count", 0)
+                or metadata.get("relations_count", 0)
+                or (has_manifest and metadata.get("imported_documents"))
+                or has_storage_artifacts
+            )
+            if is_nonempty_legacy:
+                metadata["status"] = "rebuild_required"
+                save_metadata()
+                self.index["knowledge_bases"][subject_name]["status"] = (
+                    "rebuild_required"
+                )
+                self._save_index()
+                return result_contract(
+                    status="rebuild_required",
+                    error=(
+                        "旧知识库缺少文档清单，无法安全增量更新；"
+                        "请备份后显式重建"
+                    ),
+                )
+            metadata["schema_version"] = self.METADATA_SCHEMA_VERSION
+
+        imported_documents = metadata.setdefault("imported_documents", {})
+        failed_documents = metadata.setdefault("failed_documents", {})
+        pending_deletions = metadata.setdefault("pending_deletions", [])
+
+        notes_path = Path(notes_dir)
+        if not notes_path.is_dir():
+            failed_documents["__update_input__"] = {
+                "error_kind": "notes_directory_missing",
+                "last_attempt": datetime.now().isoformat(),
+            }
+            status = "partial" if imported_documents else "failed"
+            metadata["status"] = status
+            save_metadata()
+            self.index["knowledge_bases"][subject_name]["status"] = status
             self._save_index()
-        
-        return result
+            return result_contract(
+                status=status,
+                error=f"Notes directory not found: {notes_dir}",
+                failed=1,
+                unresolved=len(failed_documents) + len(pending_deletions),
+            )
+
+        # 先恢复上次已提交新版本但未完成的旧文档清理。
+        remaining_deletions = []
+        for pending in pending_deletions:
+            try:
+                deletion = self.adapter.delete_document(
+                    subject_name, pending.get("document_id", "")
+                )
+            except Exception:
+                deletion = {"success": False}
+            if not deletion.get("success"):
+                remaining_deletions.append(pending)
+        metadata["pending_deletions"] = remaining_deletions
+
+        if note_files is None:
+            candidates = sorted(notes_path.glob("*_笔记.md"))
+        else:
+            candidates = sorted(Path(path) for path in note_files)
+
+        if not candidates:
+            failed_documents["__update_input__"] = {
+                "error_kind": "no_note_files",
+                "last_attempt": datetime.now().isoformat(),
+            }
+            status = "partial" if imported_documents else "failed"
+            metadata["status"] = status
+            save_metadata()
+            self.index["knowledge_bases"][subject_name]["status"] = status
+            self._save_index()
+            return result_contract(
+                status=status,
+                error="没有可导入的 *_笔记.md 文件",
+                unresolved=len(failed_documents) + len(remaining_deletions),
+            )
+        failed_documents.pop("__update_input__", None)
+
+        valid_files = []
+        invalid_files = []
+        for note_file in candidates:
+            if not note_file.is_file() or not note_file.name.endswith("_笔记.md"):
+                invalid_files.append(str(note_file))
+            else:
+                valid_files.append(note_file.resolve())
+
+        inserted = 0
+        skipped = 0
+        replaced = 0
+        failed_files = list(invalid_files)
+        for invalid_file in invalid_files:
+            failed_documents[Path(invalid_file).name] = {
+                "error_kind": "invalid_note_file",
+                "last_attempt": datetime.now().isoformat(),
+            }
+
+        for note_file in valid_files:
+            source_key = note_file.name
+            try:
+                content_bytes = note_file.read_bytes()
+                content = content_bytes.decode("utf-8")
+                content_hash = hashlib.sha256(content_bytes).hexdigest()
+                document_id = "doc-" + hashlib.sha256(
+                    f"{subject_name}:{source_key}:{content_hash}".encode("utf-8")
+                ).hexdigest()
+                previous = imported_documents.get(source_key)
+
+                if previous and previous.get("sha256") == content_hash:
+                    skipped += 1
+                    failed_documents.pop(source_key, None)
+                    continue
+
+                replacing = previous is not None
+                try:
+                    insert_result = self.adapter.insert(
+                        subject_name,
+                        content,
+                        document_id=document_id,
+                        file_path=str(note_file),
+                    )
+                except Exception:
+                    insert_result = {"success": False}
+                if not insert_result.get("success"):
+                    failed_files.append(str(note_file))
+                    failed_documents[source_key] = {
+                        "error_kind": "insert_failed",
+                        "last_attempt": datetime.now().isoformat(),
+                    }
+                    continue
+
+                imported_documents[source_key] = {
+                    "sha256": content_hash,
+                    "document_id": document_id,
+                    "source_name": source_key,
+                    "updated_at": datetime.now().isoformat(),
+                }
+                failed_documents.pop(source_key, None)
+                inserted += 1
+                if replacing:
+                    replaced += 1
+                    old_document_id = previous.get("document_id")
+                    if old_document_id and old_document_id != document_id:
+                        pending = {
+                            "source_name": source_key,
+                            "document_id": old_document_id,
+                        }
+                        if pending not in metadata["pending_deletions"]:
+                            metadata["pending_deletions"].append(pending)
+
+                # 先原子提交新清单，再清理旧 ID；崩溃后可从 pending_deletions 恢复。
+                save_metadata()
+                if replacing and old_document_id and old_document_id != document_id:
+                    try:
+                        delete_result = self.adapter.delete_document(
+                            subject_name, old_document_id
+                        )
+                    except Exception:
+                        delete_result = {"success": False}
+                    if delete_result.get("success"):
+                        metadata["pending_deletions"] = [
+                            item
+                            for item in metadata["pending_deletions"]
+                            if item.get("document_id") != old_document_id
+                        ]
+                        save_metadata()
+            except Exception:
+                failed_files.append(str(note_file))
+                failed_documents[source_key] = {
+                    "error_kind": "read_failed",
+                    "last_attempt": datetime.now().isoformat(),
+                }
+
+        failed = len(failed_files)
+        total = len(candidates)
+        unresolved = len(failed_documents) + len(metadata["pending_deletions"])
+        if unresolved == 0:
+            status = "ready"
+            success = True
+        elif imported_documents:
+            status = "partial"
+            success = False
+        else:
+            status = "failed"
+            success = False
+
+        metadata["status"] = status
+        save_metadata()
+
+        self.index["knowledge_bases"][subject_name]["status"] = status
+        self._save_index()
+
+        return result_contract(
+            success=success,
+            status=status,
+            inserted=inserted,
+            replaced=replaced,
+            skipped=skipped,
+            failed=failed,
+            total=total,
+            failed_files=failed_files,
+            unresolved=unresolved,
+        )
     
     def delete_kb(self, subject_name: str) -> Dict[str, Any]:
         """
@@ -238,8 +473,11 @@ class KnowledgeBaseManager:
             self._save_index()
             
             # 从适配器缓存中移除
-            if subject_name in self.adapter.rag_instances:
-                del self.adapter.rag_instances[subject_name]
+            if (
+                self._adapter is not None
+                and subject_name in self._adapter.rag_instances
+            ):
+                del self._adapter.rag_instances[subject_name]
             
             return {
                 "success": True,

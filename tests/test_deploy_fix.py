@@ -98,9 +98,6 @@ def test_deploy_production_parameters():
     print("  默认用法: python scripts/deploy_production.py")
     print("  强制重新生成: python scripts/deploy_production.py --force-regenerate")
     
-    return True
-
-
 def main():
     """主函数"""
     try:

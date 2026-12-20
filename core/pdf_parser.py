@@ -6,8 +6,11 @@ PDF解析模块
 import os
 import re
 import glob
+import json
 from pathlib import Path
 from typing import Any, List, Dict, Tuple, Optional
+
+from utils.file_utils import atomic_write_text, file_fingerprint
 
 
 MAX_PDF_SIZE_MB = 500
@@ -58,7 +61,10 @@ class PDFParser:
         pdf_files.sort(key=lambda x: self.extract_lecture_number(os.path.basename(x)))
         return pdf_files
     
-    def is_already_processed(self, output_path: str) -> bool:
+    def is_already_processed(
+        self, output_path: str, source_path: str,
+        enable_ocr: bool = False, force_ocr: bool = False
+    ) -> bool:
         """
         检查文件是否已被处理(断点续传检测)
         
@@ -68,7 +74,36 @@ class PDFParser:
         Returns:
             True表示已处理,应跳过
         """
-        return os.path.exists(output_path)
+        metadata_path = f"{output_path}.meta.json"
+        if not os.path.isfile(output_path) or not os.path.isfile(metadata_path):
+            return False
+        try:
+            with open(output_path, 'r', encoding='utf-8') as output_file:
+                if not output_file.read().strip():
+                    return False
+            with open(metadata_path, 'r', encoding='utf-8') as metadata_file:
+                metadata = json.load(metadata_file)
+            expected = {
+                'identity': self._cache_identity(
+                    source_path, enable_ocr=enable_ocr, force_ocr=force_ocr
+                ),
+                'artifact': file_fingerprint(output_path),
+            }
+            return metadata == expected
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return False
+
+    @staticmethod
+    def _cache_identity(
+        source_path: str, enable_ocr: bool = False, force_ocr: bool = False
+    ) -> dict:
+        return {
+            'schema_version': 1,
+            'source': file_fingerprint(source_path),
+            'parser': 'extract_content_from_pdf:v1',
+            'enable_ocr': bool(enable_ocr),
+            'force_ocr': bool(force_ocr),
+        }
     
     def parse_single_pdf(self, pdf_path: str, output_path: str, enable_ocr: bool = False, force_ocr: bool = False) -> Tuple[bool, Optional[str]]:
         """
@@ -91,6 +126,16 @@ class PDFParser:
             )
             
             if temp_path and saved_path:
+                metadata = {
+                    'identity': self._cache_identity(
+                        pdf_path, enable_ocr=enable_ocr, force_ocr=force_ocr
+                    ),
+                    'artifact': file_fingerprint(output_path),
+                }
+                atomic_write_text(
+                    f"{output_path}.meta.json",
+                    json.dumps(metadata, ensure_ascii=False, indent=2),
+                )
                 return True, None
             else:
                 return False, "提取失败,未返回有效路径"
@@ -161,7 +206,10 @@ class PDFParser:
             output_path = os.path.join(output_dir, output_filename)
             
             # 断点续传检测
-            if skip_existing and self.is_already_processed(output_path):
+            if skip_existing and self.is_already_processed(
+                output_path, pdf_path,
+                enable_ocr=enable_ocr, force_ocr=force_ocr
+            ):
                 if verbose:
                     print(f"⏭️  跳过(已存在): {output_filename}")
                 self.stats['skipped'] += 1

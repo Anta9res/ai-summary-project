@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-课程笔记生成 Pipeline：将 PPT/PDF 课件通过通义千问 qwen-long 模型转换为结构化、应试导向的复习笔记。附带知识图谱（LightRAG + ChromaDB）和思维导图功能。
+课程笔记生成 Pipeline：将 PPT/PDF 课件通过 OpenAI-compatible 或 DashScope 模型转换为结构化、应试导向的复习笔记。知识库、检索问答和思维导图属于 Experimental 扩展，不与核心笔记 Pipeline 共享可靠性承诺。
 
 ## Essential Commands
 
@@ -22,7 +22,7 @@ PYTHONIOENCODING=utf-8 D:\anaconda3\python.exe cli.py --input <PDF目录> --outp
 # 使用 DashScope / qwen-long
 PYTHONIOENCODING=utf-8 D:\anaconda3\python.exe cli.py --input <PDF目录> --output <输出目录> --model qwen-long --endpoint ""
 
-# 单文件模式：大PDF按章节拆分（需 PaddleOCR；输入仅含 1 个 PDF 且 > 5MB 自动启用）
+# 单文件模式：大PDF按章节拆分（需 PaddleOCR；建议显式启用）
 PYTHONIOENCODING=utf-8 D:\anaconda3\python.exe cli.py --single-file --input <含单个PDF的目录> --output <输出目录>
 
 # 仅 PDF 解析
@@ -87,7 +87,7 @@ cli.py                     # 唯一入口：参数解析 → ConfigManager → P
    - PaddleOCR 缓存：`{pdf_name}_paddleocr_full.json`（写入 PDF 所在目录，删除可强制重新解析）
 
 ### 扩展模块
-- `extensions/knowledge_graph/` — LightRAG 知识图谱（`lightrag_adapter.py`）+ ChromaDB 向量检索（`retrieval_tool.py`）+ Function Calling 问答（`qa_system.py`）+ KB 管理（`kb_manager.py`）
+- `extensions/knowledge_graph/` — Experimental LightRAG 知识库（`lightrag_adapter.py`）+ 检索工具（`retrieval_tool.py`）+ Function Calling 问答（`qa_system.py`）+ KB 管理（`kb_manager.py`）
 - `extensions/mindmap/` — Mermaid/Markmap/HTML 思维导图生成（`visualizer.py`, `mindmap_generator.py`）
 - `scripts/ppt2pdf.py` — 独立工具，Windows COM 调用 PowerPoint 批量转换
 - `scripts/deploy_production.py` — 生产环境部署脚本
@@ -96,18 +96,18 @@ cli.py                     # 唯一入口：参数解析 → ConfigManager → P
 - 默认模型 `kimi-k2.6`（opencode.ai），使用 `chat_direct` 直接文本注入
 - DashScope（qwen-long）：使用 `fileid://` 文件上传机制 — `--model qwen-long --endpoint ""`
 - 其他 OpenAI 兼容端点：`--model <model> --endpoint <url>`
-- 智能回退：未检测到 `OPENCODE_API_KEY` 时自动回退到 DashScope (qwen-long)
+- provider、endpoint、model 和密钥必须显式匹配；缺少当前路由密钥时直接报错，不跨 provider 自动回退
 - 非 DashScope 端点默认 `max_tokens=8192`（推理模型需更多 token 空间）
 - 通过 `HTTPS_PROXY` 环境变量支持代理连接
 
 ## Key Conventions
 
-- skip_existing 默认开启（断点续传），检查 output 目录是否已有对应文件
+- skip_existing 默认开启（断点续传），仅复用来源、配置和产物指纹均匹配的完整结果
 - 提示词版本 v3.0 是应试化版本（题型标注、答题要点、对比表格），已拆分为 system prompt + user prompt
-- API 密钥：优先 `OPENCODE_API_KEY`（默认 kimi-k2.6），回退 `DASHSCOPE_API_KEY`（qwen-long），优先级: env > .env > config.yaml
+- 核心 Pipeline 密钥按最终 provider 显式绑定：OpenCode 使用 `OPENCODE_API_KEY`，DashScope 使用 `DASHSCOPE_API_KEY`；优先级为 env > .env > config.yaml，不跨 provider 回退
 - `qwen_client.py` 所有函数接受 `api_key` 参数，不持有模块级密钥常量
 - `chat_with_file` 中 `fileid://` 作为 system message 唯一内容，system_prompt 移入 user message（避免 DashScope 解析失败）
-- 密钥注入链路: `ConfigManager.api_key → Pipeline → PDFParser / NoteGenerator` 以及 `ConfigManager.api_key → run_kg_commands → QASystem`
+- 核心密钥注入链路：`ConfigManager.api_key → Pipeline → PDFParser / NoteGenerator`；知识库 LLM 与 Embedding 分别使用 `KG_LLM_API_KEY`、`KG_EMBEDDING_API_KEY`，不借用核心路由密钥
 - `extract_lecture_number()` 返回 `float`，支持 "第3-4讲" → 3.4，未知讲次返回 999.0
 - `integrator.py` 中 `extract_lecture_number = staticmethod(PDFParser.extract_lecture_number)` 引用统一实现
 - 当前 API 限制 max_workers=1，不支持并行处理
@@ -118,4 +118,4 @@ cli.py                     # 唯一入口：参数解析 → ConfigManager → P
 - 使用 `pyproject.toml` 管理依赖，`pip install -e .` 后可移除 `sys.path.insert()` 依赖
 - `config_manager.py` 使用 `copy.deepcopy()` 防止 DEFAULT_CONFIG 被意外修改
 - `_merge_batch_results` 使用 `_get_layouts()` 统一读写 `result.result.layoutParsingResults`（两层嵌套结构），修复分批合并丢失数据
-- 单文件自动分流：`cli.py` 检测到单 PDF > 5MB 时自动设置 `args.single_file = True`
+- 单文件分流：`cli.py` 检测到单 PDF > 5MB 时先做 PaddleOCR 能力预检；交互终端仅在用户确认后启用，非交互环境不自动切换，推荐显式传入 `--single-file`

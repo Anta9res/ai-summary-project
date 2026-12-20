@@ -5,13 +5,30 @@ LightRAG基础功能测试
 
 import os
 import sys
+import tempfile
+from functools import wraps
 from pathlib import Path
+import pytest
+
+
+pytestmark = pytest.mark.external
 
 # 添加项目根目录到路径
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 
+def require_true(test_func):
+    """让旧式布尔返回测试在 pytest 下真正失败。"""
+    @wraps(test_func)
+    def wrapper(*args, **kwargs):
+        result = test_func(*args, **kwargs)
+        assert result is True, f"{test_func.__name__} 返回失败"
+        return None
+    return wrapper
+
+
+@require_true
 def test_lightrag_import():
     """测试LightRAG是否可以正常导入"""
     try:
@@ -23,6 +40,7 @@ def test_lightrag_import():
         return False
 
 
+@require_true
 def test_dependencies():
     """测试相关依赖是否安装"""
     dependencies = [
@@ -44,32 +62,25 @@ def test_dependencies():
     return all_ok
 
 
+@require_true
 def test_lightrag_basic_setup():
     """测试LightRAG基本初始化"""
     try:
         from lightrag import LightRAG, QueryParam
         
-        # 创建临时工作目录
-        test_dir = project_root / "tests" / "temp_lightrag"
-        test_dir.mkdir(exist_ok=True)
-        
-        print("\n正在测试LightRAG类和QueryParam...")
-        print(f"✅ LightRAG类导入成功: {LightRAG}")
-        print(f"✅ QueryParam类导入成功: {QueryParam}")
-        
-        # 检查LightRAG的基本属性
-        print("\n检查LightRAG可用方法:")
-        methods = [m for m in dir(LightRAG) if not m.startswith('_')]
-        for method in methods[:10]:  # 显示前10个方法
-            print(f"  - {method}")
-        
-        print("\n✅ LightRAG基本结构测试通过")
-        print("⚠️  注意：完整功能需要配置LLM模型（通义千问）")
-        
-        # 清理临时目录
-        if test_dir.exists():
-            import shutil
-            shutil.rmtree(test_dir)
+        with tempfile.TemporaryDirectory(prefix="lightrag-test-"):
+            print("\n正在测试LightRAG类和QueryParam...")
+            print(f"✅ LightRAG类导入成功: {LightRAG}")
+            print(f"✅ QueryParam类导入成功: {QueryParam}")
+
+            # 检查LightRAG的基本属性
+            print("\n检查LightRAG可用方法:")
+            methods = [m for m in dir(LightRAG) if not m.startswith('_')]
+            for method in methods[:10]:  # 显示前10个方法
+                print(f"  - {method}")
+
+            print("\n✅ LightRAG基本结构测试通过")
+            print("⚠️  注意：完整功能需要配置LLM模型（通义千问）")
         
         return True
         
@@ -80,6 +91,7 @@ def test_lightrag_basic_setup():
         return False
 
 
+@require_true
 def test_qwen_client_available():
     """测试通义千问客户端是否可用"""
     try:
@@ -120,19 +132,19 @@ def main():
     
     # 测试1: LightRAG导入
     print("\n【测试1】LightRAG导入测试")
-    results.append(test_lightrag_import())
+    results.append(test_lightrag_import.__wrapped__())
     
     # 测试2: 依赖检查
     print("\n【测试2】依赖库检查")
-    results.append(test_dependencies())
+    results.append(test_dependencies.__wrapped__())
     
     # 测试3: 通义千问客户端
     print("\n【测试3】通义千问客户端检查")
-    results.append(test_qwen_client_available())
+    results.append(test_qwen_client_available.__wrapped__())
     
     # 测试4: LightRAG基本功能
     print("\n【测试4】LightRAG基本初始化测试")
-    results.append(test_lightrag_basic_setup())
+    results.append(test_lightrag_basic_setup.__wrapped__())
     
     # 总结
     print("\n" + "=" * 60)

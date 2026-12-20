@@ -31,12 +31,17 @@ Thumbs.db
 
 # Generated outputs
 output*/
+var/
+courses/
 Finished/
 raw_texts/
 knowledge_bases/
 logs/
+tests/test_output/*
+*_paddleocr_full.json
 
 # Large working files
+# 旧版本地课程目录兼容规则；新课程统一放入 courses/ 或仓库外。
 民法/
 
 # Temp
